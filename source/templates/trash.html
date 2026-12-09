@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}Recycle bin - Krav-Bondanh{% endblock %}
+
+{% block content %}
+<header>
+  <div class="logo"><span class="logo-mark">K</span>Krav-Bondanh</div>
+  <div class="search-wrap">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+         stroke-width="2" stroke-linecap="round" aria-hidden="true">
+      <circle cx="11" cy="11" r="7"></circle>
+      <path d="M20 20l-3.6-3.6"></path>
+    </svg>
+    <input class="search" id="q" type="search" placeholder="Search recycle bin" aria-label="Search recycle bin">
+  </div>
+  <div class="who">
+    <span class="avatar">{{ username[:1]|upper }}</span>
+    <span class="uname">{{ username }}</span>
+    {% if is_admin %}<a class="admin-link" href="{{ url_for('admin') }}">Admin</a>{% endif %}
+    <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}"><button>Sign out</button></form>
+  </div>
+</header>
+
+<div class="layout">
+  <aside>
+    <a class="new" href="{{ url_for('index') }}">My Drive</a>
+    <div class="nav">Recycle bin</div>
+    <p class="trash-hint">Deleted files stay here until restored or permanently deleted.</p>
+  </aside>
+
+  <main id="main" data-csrf="{{ csrf_token() }}">
+    <div class="drive-heading">
+      <h2>Recycle bin <span class="count">{{ files|length }} item{{ 's' if files|length != 1 else '' }}</span></h2>
+    </div>
+    {% if files %}
+    <table id="tbl">
+      <tr><th>Name</th><th class="hide-m">Location</th><th class="hide-m">Deleted by</th><th class="hide-m">Deleted</th><th class="hide-m">Size</th><th></th></tr>
+      {% for f in files %}
+      <tr class="row" data-name="{{ f.name|lower }}">
+        <td><span class="ico k-{{ f.kind }}">{{ f.label }}</span>{{ f.name }}</td>
+        <td class="hide-m">{{ f.location }}</td>
+        <td class="hide-m">{{ f.deleted_by }}</td>
+        <td class="hide-m">{{ f.deleted_at }}</td>
+        <td class="hide-m">{{ f.size }}</td>
+        <td>
+          <div class="act trash-actions">
+            <form method="post" action="{{ url_for('restore_from_trash', trash_id=f.id) }}">
+              <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+              <button class="text-action" type="submit" title="Restore {{ f.name }}">Restore</button>
+            </form>
+            <form class="permanent-delete-form" method="post" action="{{ url_for('permanently_delete_from_trash', trash_id=f.id) }}" data-name="{{ f.name }}">
+              <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+              <button class="text-action" type="submit" title="Permanently delete {{ f.name }}">Delete forever</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% else %}
+    <div class="empty">
+      <span class="icon">
+        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 7h16"></path><path d="M9 7V4.5h6V7"></path>
+          <path d="M6.5 7l.9 12.5h9.2L17.5 7"></path>
+        </svg>
+      </span>
+      <p>Your recycle bin is empty.</p>
+    </div>
+    {% endif %}
+  </main>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+{% endblock %}

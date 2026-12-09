@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% block title %}Admin - Krav-Bondanh{% endblock %}
+
+{% block content %}
+<header>
+  <div class="logo"><span class="logo-mark">K</span>Krav-Bondanh</div>
+  <div class="who">
+    <span class="avatar">{{ session.username[:1]|upper }}</span>
+    <span class="uname">{{ session.username }}</span>
+    <a class="admin-link" href="{{ url_for('index') }}">My Drive</a>
+    <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}"><button>Sign out</button></form>
+  </div>
+</header>
+
+<main class="admin-main">
+  <h2>Admin</h2>
+  {% for message in get_flashed_messages() %}<div class="notice">{{ message }}</div>{% endfor %}
+
+  <div class="admin-grid">
+    <section class="admin-panel">
+      <h3>Create user</h3>
+      <form class="admin-form" method="post" action="{{ url_for('create_user') }}">
+        <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+        <label>Username
+          <input name="username" maxlength="32" pattern="[A-Za-z0-9_.-]{1,32}" required>
+        </label>
+        <label>Temporary password
+          <input name="password" type="password" minlength="10" autocomplete="new-password" required>
+        </label>
+        <label>Workspace folder
+          <select name="workspace_folder" required>
+            <option value="">Select a folder</option>
+            {% for folder in folders %}<option value="{{ folder }}">{{ folder }}</option>{% endfor %}
+          </select>
+        </label>
+        <button class="new" type="submit">Create user</button>
+      </form>
+      <p>Workspace users can view, upload, and download files only in their assigned folder. They cannot delete files or access other folders.</p>
+      <h3>Users</h3>
+      <ul class="admin-list">
+        {% for user in users %}
+        <li class="user-row">
+          <div class="user-details">
+            <span>{{ user.username }}</span>
+            <span class="role">{{ user.role }}{% if user.workspace_folder %} · {{ user.workspace_folder }}{% endif %}</span>
+          </div>
+          {% if user.role != 'admin' %}
+          <form class="workspace-grant-form" method="post" action="{{ url_for('assign_workspace', user_id=user.id) }}">
+            <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+            <select name="workspace_folder" aria-label="Workspace folder for {{ user.username }}" required>
+              {% for folder in folders %}
+              <option value="{{ folder }}" {% if user.workspace_folder == folder %}selected{% endif %}>{{ folder }}</option>
+              {% endfor %}
+            </select>
+            <button type="submit">Grant access</button>
+          </form>
+          {% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+
+    <section class="admin-panel">
+      <h3>Create shared folder</h3>
+      <p>Admins can manage files in shared folders. Workspace users can only use their assigned folder.</p>
+      <form class="admin-form" method="post" action="{{ url_for('create_shared_folder') }}">
+        <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+        <label>Folder name
+          <input name="name" maxlength="50" pattern="[A-Za-z0-9_.-]{1,50}" required>
+        </label>
+        <button class="new" type="submit">Create folder</button>
+      </form>
+      <h3>Shared folders</h3>
+      <ul class="admin-list">
+        {% for folder in folders %}
+        <li><a href="{{ url_for('shared_drive', folder_path=folder) }}">{{ folder }}</a></li>
+        {% else %}
+        <li class="folder-empty">No shared folders yet</li>
+        {% endfor %}
+      </ul>
+    </section>
+
+    <section class="admin-panel activity-panel">
+      <h3>Recent uploads</h3>
+      <p>Latest 100 uploaded files, including who uploaded each one and where it was saved.</p>
+      {% if activity %}
+      <table class="activity-table">
+        <tr><th>File</th><th>Folder</th><th>Uploaded by</th><th class="hide-m">Time</th></tr>
+        {% for item in activity %}
+        <tr>
+          <td>{{ item.filename }}</td>
+          <td>{{ item.location }}</td>
+          <td>{{ item.username }}</td>
+          <td class="hide-m">{{ item.uploaded_at }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+      {% else %}
+      <p class="folder-empty">No uploads have been recorded yet.</p>
+      {% endif %}
+    </section>
+  </div>
+</main>
+{% endblock %}
