@@ -1,5 +1,5 @@
 # Python runtime dependencies. Install Tailscale on the host (see README.md).
-Flask>=3.0
+Flask>=3.1
 Werkzeug>=3.0
 waitress>=3.0
 cryptography>=46

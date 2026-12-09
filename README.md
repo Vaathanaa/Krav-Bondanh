@@ -156,6 +156,17 @@ Run the application from `source/`.
   already ignored by git).
 - Optional extras: nginx with a self-signed TLS cert, fail2ban on login.
 
+### Updating an existing server checkout
+
+The deployment commit removes previously tracked runtime files. **Before the first pull of this update, stop the app and back up the current SQLite database, storage directory and encryption key outside the checkout.** Keep the backup private. After pulling, point `DB_PATH`, `STORAGE_DIR`, `FILE_KEY_PATH` and `SESSION_KEY_PATH` at private paths outside Git. Use a fresh session key. Preserve the original file key with the matching data until you can migrate those files safely. Verify a known download with its original SHA-256 before retiring the backup.
+
+## Deployment security
+
+- Keep the database, uploads and both keys off Git. A previous commit tracked these files. Treat its keys and password hashes as exposed wherever the commit was shared. Rotate the Flask session key, reset affected account passwords, and migrate encrypted files to a new file key using a verified backup. Replacing the old file key in place would make files encrypted with it unreadable. Coordinate history cleanup with everyone who cloned the repository. [GitHub guide to removing sensitive data](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository)
+- Set `SESSION_KEY_PATH` to keep the session key outside the checkout or inject a random `SESSION_SECRET_KEY` through the host’s secret manager. Use a private key file (mode 0600) and keep the containing directory private. Restart after rotation so the running process loads the new key. Existing browser sessions will require a fresh sign-in.
+- To serve browser HTTPS, run Waitress on loopback behind a trusted HTTPS proxy such as Tailscale Serve and set `SESSION_COOKIE_SECURE=1` for that process. Use the HTTPS URL for sign-in. For the documented direct HTTP setup, constrain access to the tailnet and keep the HTTPS cookie switch disabled. [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
+- Stored files are delivered as attachments and may include any file type. Content scanning is a separate deployment control. Configure `MAX_UPLOAD_BYTES` to bound the incoming request, including multipart overhead. Waitress and Flask may spool incoming requests to disk before the app verifies them. Put temporary files on a private, capacity-limited volume if needed.
+
 ## Access and resource limits
 
 Each personal drive and shared workspace has a 10 GiB quota including its recycle bin. Set `DRIVE_QUOTA_BYTES` to override it. Downloads allow two simultaneous verified streams per server process. Login accepts up to 10 submissions per account and 30 per client address in a five-minute window. Existing roles are preserved on startup; use the local `addadmin` command to grant administrative access.

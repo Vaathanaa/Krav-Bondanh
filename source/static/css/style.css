@@ -720,20 +720,27 @@ tr.row:hover .act button { color: #3c4043; }
   border-radius: 12px;
   padding: 14px 18px;
   display: none;
-  min-width: 280px;
+  width: min(360px, calc(100% - 48px));
+  z-index: 10;
+  overflow-wrap: anywhere;
   font-size: 14px;
   box-shadow: var(--shadow-md);
   animation: rise .2s ease both;
 }
 
+#toast.visible { display: block; }
+
 #bar {
-  height: 4px;
-  background: var(--blue);
-  width: 0;
+  display: block;
+  width: 100%;
+  height: 8px;
   margin-top: 10px;
-  border-radius: 2px;
-  transition: width .15s;
+  accent-color: #86b7ff;
 }
+
+.box label { display: block; margin-bottom: 6px; }
+td:first-child { overflow-wrap: anywhere; }
+.act a, .act button { color: var(--muted); }
 
 @keyframes rise {
   from { opacity: 0; transform: translateY(6px); }
@@ -800,6 +807,8 @@ tr.row:hover .act button { color: #3c4043; }
   .page-heading .new { margin-bottom: 4px; }
   .admin-panel { padding: 16px; }
   .workspace-grant-form { flex-basis: 100%; }
+  .trash-actions { flex-wrap: wrap; }
+  th, td { padding-inline: 6px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

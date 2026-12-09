@@ -22,9 +22,9 @@
       <form class="admin-form" method="post" action="{{ url_for('create_user') }}">
         <input type="hidden" name="csrf" value="{{ csrf_token() }}">
         <label>Username
-          <input name="username" maxlength="32" pattern="[A-Za-z0-9_.-]{1,32}" required>
+          <input name="username" maxlength="32" pattern="[A-Za-z0-9_.\-]{1,32}" required>
         </label>
-        <label>Temporary password
+        <label>Initial password
           <input name="password" type="password" minlength="10" autocomplete="new-password" required>
         </label>
         <label>Workspace folder
@@ -66,7 +66,7 @@
       <form class="admin-form" method="post" action="{{ url_for('create_shared_folder') }}">
         <input type="hidden" name="csrf" value="{{ csrf_token() }}">
         <label>Folder name
-          <input name="name" maxlength="50" pattern="[A-Za-z0-9_.-]{1,50}" required>
+          <input name="name" maxlength="50" pattern="[A-Za-z0-9_.\-]{1,50}" required>
         </label>
         <button class="new" type="submit">Create folder</button>
       </form>

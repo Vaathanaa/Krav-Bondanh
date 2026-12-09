@@ -28,7 +28,7 @@
   </aside>
 
   {% if can_upload %}
-  <main id="main" data-csrf="{{ csrf_token() }}" data-upload-url="{{ url_for('upload_shared', folder_path=folder_path) }}">
+  <main id="main" data-csrf="{{ csrf_token() }}" data-upload-limit="{{ upload_limit }}" data-upload-url="{{ url_for('upload_shared', folder_path=folder_path) }}">
   {% else %}
   <main id="main">
   {% endif %}
@@ -55,7 +55,7 @@
             <input type="hidden" name="csrf" value="{{ csrf_token() }}">
             <input type="hidden" name="parent_folder" value="{{ folder_path }}">
             <label>Folder name
-              <input name="name" maxlength="50" pattern="[A-Za-z0-9_.-]{1,50}" required>
+              <input name="name" maxlength="50" pattern="[A-Za-z0-9_.\-]{1,50}" required>
             </label>
             <button type="submit">Create folder</button>
           </form>
@@ -75,7 +75,7 @@
         {% set child_path = folder_path ~ '/' ~ subfolder %}
         <tr class="row folder-row" data-name="{{ subfolder|lower }}"
             data-href="{{ url_for('shared_drive', folder_path=child_path) }}"
-            tabindex="0" role="link" aria-label="Open folder {{ subfolder }}">
+            >
           <td>
             <svg class="folder-icon" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M10 4H3.5A1.5 1.5 0 0 0 2 5.5v13A1.5 1.5 0 0 0 3.5 20h17a1.5 1.5 0 0 0 1.5-1.5v-11A1.5 1.5 0 0 0 20.5 6H11l-1-2z"></path>
@@ -139,7 +139,7 @@
     {% endif %}
   </main>
 </div>
-{% if can_upload %}<div id="toast"><span id="msg"></span><div id="bar"></div></div>{% endif %}
+{% if can_upload %}<div id="toast"><span id="msg" role="status" aria-live="polite"></span><progress id="bar" max="100" value="0" aria-label="Upload progress"></progress></div>{% endif %}
 {% endblock %}
 
 {% block scripts %}

@@ -31,7 +31,7 @@
       worker.onerror = reject;
       worker.onmessage = ({ data }) => {
         if (data.checksum) resolve(data.checksum);
-        else bar.style.width = data.percent + "%";
+        else bar.value = data.percent;
       };
       worker.postMessage(file);
     });
@@ -40,16 +40,23 @@
   async function upload(list) {
     const files = Array.from(list);
     if (!files.length || uploading) return;
+    toast.classList.add("visible");
+    bar.value = 0;
+    const limit = Number(main.dataset.uploadLimit);
+    if (files.reduce((total, file) => total + file.size, 0) >= limit) {
+      msg.textContent = "This selection exceeds the upload limit. Choose fewer or smaller files.";
+      picker.value = "";
+      return;
+    }
     uploading = true;
     picker.value = "";
     newBtn.disabled = true;
-    toast.style.display = "block";
     const fd = new FormData();
     let worker;
     try {
       worker = new Worker(workerUrl);
       for (const file of files) {
-        bar.style.width = "0";
+        bar.value = 0;
         msg.textContent = "Checking " + file.name;
         fd.append("sha256", await checksum(worker, file));
         fd.append("files", file);
@@ -66,24 +73,25 @@
     const xhr = new XMLHttpRequest();
     xhr.open("POST", UPLOAD_URL);
     xhr.setRequestHeader("X-CSRF", CSRF);
+    xhr.responseType = "json";
 
-    toast.style.display = "block";
-    bar.style.width = "0";
+    bar.value = 0;
     msg.textContent = "Uploading " + files.length + " file(s)";
 
     xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) bar.style.width = (100 * e.loaded / e.total) + "%";
+      if (e.lengthComputable) bar.value = 100 * e.loaded / e.total;
     };
+    xhr.upload.onload = () => { msg.textContent = "Verifying and saving files…"; };
     xhr.onload = () => {
       const type = xhr.getResponseHeader("Content-Type") || "";
-      if (xhr.status === 200 && type.includes("application/json")) {
+      if (xhr.status === 200 && type.includes("application/json") && xhr.response?.saved) {
         location.reload();
       } else if (xhr.status === 422) {
-        msg.textContent = "Upload integrity check failed. Select the files and retry.";
+        msg.textContent = xhr.response?.error || "Upload verification failed. Select the files and retry.";
       } else if (xhr.status === 400) {
         msg.textContent = "Upload failed: session token expired - reload the page";
       } else if (xhr.status === 413) {
-        msg.textContent = "Upload failed: file is larger than 2 GB";
+        msg.textContent = xhr.response?.error || "The selection exceeds the server upload limit.";
       } else if (xhr.status === 200) {
         msg.textContent = "Upload failed: session expired - sign in again";
       } else {
@@ -148,12 +156,6 @@
     const open = () => location.assign(row.dataset.href);
     row.addEventListener("click", (e) => {
       if (!e.target.closest("a, button, form")) open();
-    });
-    row.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        open();
-      }
     });
   });
 

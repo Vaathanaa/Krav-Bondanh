@@ -15,12 +15,14 @@ Project layout:
     static/css/         stylesheet
     static/js/          browser behaviour (upload, drag-and-drop, search)
 """
+import errno
 import getpass
 import hashlib
 import os
 import re
 import secrets
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -29,7 +31,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -46,30 +48,64 @@ SHARED_STORAGE = STORAGE / "shared"
 TRASH_STORAGE = STORAGE / ".trash"
 DB_PATH = Path(os.environ.get("DB_PATH", BASE / "users.db"))
 FILE_KEY_PATH = Path(os.environ.get("FILE_KEY_PATH", BASE / "file-encryption.key"))
-KEY_PATH = BASE / "secret.key"
+KEY_PATH = Path(os.environ.get("SESSION_KEY_PATH", BASE / "secret.key"))
 _initialized_db_path = None
 
 DRIVE_QUOTA = int(os.environ.get("DRIVE_QUOTA_BYTES", 10 * 1024 ** 3))
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 2 * 1024 ** 3))
+if DRIVE_QUOTA <= 0 or MAX_UPLOAD_BYTES <= 0:
+    raise ValueError("Upload and storage limits must be positive.")
 download_slots = BoundedSemaphore(2)
 os.umask(0o077)
 STORAGE.mkdir(parents=True, exist_ok=True)
-SHARED_STORAGE.mkdir(parents=True, exist_ok=True)
-if not KEY_PATH.exists():
-    KEY_PATH.write_text(secrets.token_hex(32))
-    os.chmod(KEY_PATH, 0o600)
+if any(directory.is_symlink() for directory in (STORAGE, SHARED_STORAGE)):
+    raise RuntimeError("Configure a real directory for application storage.")
+SHARED_STORAGE.mkdir(exist_ok=True)
+
+
+def session_key():
+    configured = os.environ.get("SESSION_SECRET_KEY")
+    if configured is not None:
+        if len(configured) < 32:
+            raise ValueError("SESSION_SECRET_KEY must contain at least 32 characters.")
+        return configured
+    if not KEY_PATH.exists():
+        # Publish only after all bytes are written, so concurrent starts read a complete key.
+        with tempfile.NamedTemporaryFile(dir=KEY_PATH.parent) as staged:
+            staged.write(secrets.token_hex(32).encode())
+            staged.flush()
+            try:
+                os.link(staged.name, KEY_PATH)
+            except FileExistsError:
+                pass
+    fd = os.open(KEY_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
+            raise RuntimeError("The session key must be a private regular file (mode 0600).")
+        key = source.read(1025).strip()
+    if not 32 <= len(key) <= 1024:
+        raise RuntimeError("The session key has an invalid length.")
+    return key
+
 
 app = Flask(__name__)
-app.secret_key = KEY_PATH.read_text().strip()
+app.secret_key = session_key()
 app.config.update(
-    MAX_CONTENT_LENGTH=2 * 1024 ** 3,          # 2 GB per upload request
+    MAX_CONTENT_LENGTH=MAX_UPLOAD_BYTES,
+    MAX_FORM_PARTS=200,
     SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE") == "1",
     SESSION_COOKIE_SAMESITE="Lax",
-    TEMPLATES_AUTO_RELOAD=True,
 )
+DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_urlsafe(32))
 
 
 # ---------- database ----------
 def db():
+    """Open one SQLite connection per Flask application context and reuse it for the
+    request.
+    """
     if "db" not in g:
         g.db = sqlite3.connect(DB_PATH)
         g.db.row_factory = sqlite3.Row
@@ -78,15 +114,20 @@ def db():
 
 @app.teardown_appcontext
 def close_db(_):
+    """Close the context's SQLite connection when Flask finishes handling the request."""
     conn = g.pop("db", None)
     if conn:
         conn.close()
 
 
 def init_db():
+    """Create the account, upload, integrity, login-limit and recycle-bin tables. Upgrade
+    older schemas while preserving existing records and account roles.
+    """
     global _initialized_db_path
     with closing(sqlite3.connect(DB_PATH)) as conn:
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS users ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -131,6 +172,10 @@ def init_db():
                 "ON upload_log (storage_scope, folder_name, filename, id)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS upload_log_personal "
+                "ON upload_log (storage_scope, user_id, folder_name, filename, id)"
+            )
+            conn.execute(
                 "CREATE TABLE IF NOT EXISTS recycle_bin ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT,"
                 "user_id INTEGER NOT NULL,"
@@ -149,18 +194,31 @@ def init_db():
 
 @app.before_request
 def ensure_database():
+    """Before a request, initialize the database if this process has not prepared the
+    configured database path.
+    """
+    if request.method == "POST" and request.endpoint not in {"upload", "upload_shared"}:
+        request.max_content_length = min(app.config["MAX_CONTENT_LENGTH"], 32 * 1024)
     if _initialized_db_path != DB_PATH.resolve():
         init_db()
 
 
 # ---------- helpers ----------
 def user_dir() -> Path:
+    """Return the signed-in user's private storage directory, creating it under their
+    numeric user ID when needed.
+    """
     d = STORAGE / str(session["uid"])
-    d.mkdir(parents=True, exist_ok=True)
+    d.mkdir(exist_ok=True)
+    if d.is_symlink():
+        abort(404)
     return d
 
 
 def shared_folder(folder_path: str) -> Path:
+    """Resolve a shared-folder path one component at a time. Reject unsafe names, symbolic
+    links and missing directories with HTTP 404.
+    """
     parts = folder_path.split("/")
     if not folder_path or any(
         not part or part in {".", ".."} or secure_filename(part) != part
@@ -168,6 +226,8 @@ def shared_folder(folder_path: str) -> Path:
     ):
         abort(404)
     folder = SHARED_STORAGE
+    if folder.is_symlink():
+        abort(404)
     for part in parts:
         folder = folder / part
         if folder.is_symlink():
@@ -178,6 +238,7 @@ def shared_folder(folder_path: str) -> Path:
 
 
 def shared_folder_names() -> list[str]:
+    """List the names of top-level workspaces for the admin dashboard and folder picker."""
     return sorted(
         p.name for p in SHARED_STORAGE.iterdir()
         if p.is_dir() and not p.is_symlink()
@@ -185,6 +246,9 @@ def shared_folder_names() -> list[str]:
 
 
 def subfolder_names(folder_path: str) -> list[str]:
+    """Return the immediate child directories of a validated workspace folder for display
+    in the browser.
+    """
     folder = shared_folder(folder_path)
     return sorted(
         p.name for p in folder.iterdir()
@@ -193,11 +257,17 @@ def subfolder_names(folder_path: str) -> list[str]:
 
 
 def workspace_can_access(folder_path: str) -> bool:
+    """Check whether the requested path is the assigned workspace or one of its
+    descendants.
+    """
     root = assigned_workspace_folder()
     return folder_path == root or folder_path.startswith(root + "/")
 
 
 def folder_breadcrumbs(folder_path: str, workspace_root: Optional[str] = None):
+    """Build the clickable folder trail. For workspace accounts, start the trail at their
+    assigned root.
+    """
     parts = folder_path.split("/")
     if workspace_root:
         root_parts = workspace_root.split("/")
@@ -217,6 +287,9 @@ def folder_breadcrumbs(folder_path: str, workspace_root: Optional[str] = None):
 
 
 def assigned_workspace_folder() -> str:
+    """Read the current user's workspace assignment from SQLite and verify the directory
+    exists before returning its name.
+    """
     row = db().execute(
         "SELECT role, workspace_folder FROM users WHERE id = ?",
         (session["uid"],),
@@ -228,10 +301,14 @@ def assigned_workspace_folder() -> str:
 
 
 def storage_key(path: Path) -> str:
+    """Convert a filesystem path into the relative path used to identify a file in SQLite."""
     return path.relative_to(STORAGE).as_posix()
 
 
 def hash_stream(source, destination=None):
+    """Compute SHA-256 over a stream in 1 MiB chunks. If a destination is supplied, also
+    copy the bytes into it.
+    """
     digest = hashlib.sha256()
     while chunk := source.read(1024 * 1024):
         digest.update(chunk)
@@ -241,12 +318,18 @@ def hash_stream(source, destination=None):
 
 
 def validate_key_location():
+    """Require a file-encryption key separate from upload storage, the SQLite database and
+    the Flask session key.
+    """
     path = FILE_KEY_PATH.resolve()
     if path.is_relative_to(STORAGE.resolve()) or path in (KEY_PATH.resolve(), DB_PATH.resolve()):
         raise ValueError("Choose a separate encryption key file outside storage.")
 
 
 def create_file_key():
+    """Generate a 32-byte AES key in a new owner-only file. Exclusive creation prevents
+    replacing a key needed by existing uploads.
+    """
     validate_key_location()
     fd = os.open(FILE_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as output:
@@ -256,13 +339,22 @@ def create_file_key():
 
 
 def file_key(*, register=False):
+    """Load the AES key and compare its fingerprint with SQLite. The first upload may
+    register the fingerprint; missing or mismatched keys block access.
+    """
     try:
         validate_key_location()
-        key = FILE_KEY_PATH.read_bytes()
+        fd = os.open(FILE_KEY_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
+                abort(503, "File encryption key must be a private regular file.")
+            key = source.read(33)
     except (OSError, ValueError):
         abort(503, "File encryption key unavailable.")
     if len(key) != 32:
         abort(503, "Invalid file encryption key.")
+    # SQLite stores this fingerprint so the app can recognize the original key after a restart.
     fingerprint = hashlib.sha256(key).hexdigest()
     conn = db()
     row = conn.execute("SELECT fingerprint FROM storage_key_identity WHERE id=1").fetchone()
@@ -275,19 +367,31 @@ def file_key(*, register=False):
     return key
 
 
-def encrypt_upload(source, destination, key):
+def encrypt_upload(source, destination, key, max_bytes):
+    """Hash the incoming plaintext and write AES-256-GCM ciphertext to staging. Return the
+    plaintext SHA-256 and the fresh nonce plus authentication tag.
+    """
+    # Give each upload a fresh nonce, even when two files contain identical bytes.
     nonce = secrets.token_bytes(12)
     encryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
     digest = hashlib.sha256()
     while chunk := source.read(1024 * 1024):
+        max_bytes -= len(chunk)
+        if max_bytes < 0:
+            abort(413, "Drive storage quota exceeded.")
         digest.update(chunk)
+        # The digest above uses the original bytes; only encrypted bytes go into staging.
         destination.write(encryptor.update(chunk))
     destination.write(encryptor.finalize())
     return digest.hexdigest(), nonce + encryptor.tag
 
 
 def decrypt_snapshot(source, destination, params, key):
-    if len(params) != 28:
+    """Decrypt stored bytes into a private temporary snapshot and hash the plaintext.
+    Finalizing GCM verifies the tag; a mismatch aborts before any snapshot bytes reach
+    the browser.
+    """
+    if not isinstance(params, bytes) or len(params) != 28:
         abort(409, "Invalid file encryption metadata.")
     decryptor = Cipher(algorithms.AES(key), modes.GCM(params[:12], params[12:])).decryptor()
     digest = hashlib.sha256()
@@ -296,6 +400,7 @@ def decrypt_snapshot(source, destination, params, key):
         digest.update(plaintext)
         destination.write(plaintext)
     try:
+        # This checks the stored tag. An older encrypted backup can fail here even if its filename matches.
         decryptor.finalize()
     except InvalidTag:
         abort(409, "File authentication failed. Download blocked.")
@@ -303,7 +408,10 @@ def decrypt_snapshot(source, destination, params, key):
 
 
 def baseline_existing_files():
-    """Record only missing checksums, using the administrator's trusted copy."""
+    """Record missing checksums for trusted legacy files, including recycled files. The
+    initial digest describes the bytes present when the administrator runs this
+    command.
+    """
     count = 0
     with closing(sqlite3.connect(DB_PATH)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -327,6 +435,11 @@ def baseline_existing_files():
 
 
 def drive_usage(scope, folder_name):
+    """Count live and recycled bytes for a personal drive or a whole shared workspace.
+    Moving a file to the recycle bin therefore keeps it in the quota.
+    """
+    if TRASH_STORAGE.is_symlink():
+        abort(503, "Recycle bin storage is unavailable.")
     if scope == "personal":
         root = user_dir()
         rows = db().execute("SELECT id FROM recycle_bin WHERE storage_scope=? AND user_id=?",
@@ -338,7 +451,14 @@ def drive_usage(scope, folder_name):
                             "(folder_name=? OR instr(folder_name, ?) = 1)",
                             (scope, workspace, workspace + "/"))
     paths = (Path(folder) / name for folder, _, names in os.walk(root) for name in names)
-    used = sum(p.stat().st_size for p in paths if not p.is_symlink() and p.is_file())
+    used = 0
+    for path in paths:
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(metadata.st_mode):
+            used += metadata.st_size
     for row in rows:
         trashed = TRASH_STORAGE / str(row["id"])
         if trashed.is_file() and not trashed.is_symlink():
@@ -347,6 +467,10 @@ def drive_usage(scope, folder_name):
 
 
 def save_uploads(folder, scope, folder_name=None):
+    """Compare each browser checksum with the server's hash while staging encrypted files.
+    After the entire batch passes verification, check the quota and publish the files
+    and database records together.
+    """
     uploads = request.files.getlist("files")
     checksums = request.form.getlist("sha256")
     if (not uploads or len(uploads) != len(checksums)
@@ -357,15 +481,23 @@ def save_uploads(folder, scope, folder_name=None):
     saved = []
     staging = STORAGE / ".incoming"
     staging.mkdir(mode=0o700, exist_ok=True)
+    if staging.is_symlink():
+        abort(503, "Upload storage is unavailable.")
+    remaining = DRIVE_QUOTA - drive_usage(scope, folder_name)
+    if remaining < 0:
+        abort(413, "Drive storage quota exceeded.")
     with tempfile.TemporaryDirectory(dir=staging) as batch:
         verified = []
         for index, (upload, expected) in enumerate(zip(uploads, checksums)):
             name = secure_filename(upload.filename or "")
-            if not name:
+            if not name or len(name) > 200:
                 return jsonify(error="Invalid filename."), 422
+            # Use the batch index so files with identical names get separate temporary copies.
             staged = Path(batch) / str(index)
             with staged.open("wb") as output:
-                digest, params = encrypt_upload(upload.stream, output, key)
+                digest, params = encrypt_upload(upload.stream, output, key, remaining)
+                remaining -= output.tell()
+            # Compare against the digest Chrome sent. Reject the entire selection before publishing any file.
             if not secrets.compare_digest(digest, expected.lower()):
                 return jsonify(error="Upload checksum mismatch.", filename=name), 422
             verified.append((name, staged, digest, params))
@@ -373,6 +505,7 @@ def save_uploads(folder, scope, folder_name=None):
         conn = db()
         published = []
         try:
+            # Reserve the database write lock before counting usage so concurrent uploads cannot claim the same free quota.
             conn.execute("BEGIN IMMEDIATE")
             if drive_usage(scope, folder_name) + sum(item[1].stat().st_size for item in verified) > DRIVE_QUOTA:
                 abort(413, "Drive storage quota exceeded.")
@@ -388,6 +521,7 @@ def save_uploads(folder, scope, folder_name=None):
                     (session["uid"], session["username"], scope, folder_name, name,
                      datetime.now(timezone.utc).isoformat(timespec="seconds")),
                 )
+                # Publish the staged ciphertext without copying it again. A hard link cannot overwrite an existing file.
                 os.link(staged, target)
                 published.append(target)
                 saved.append(name)
@@ -404,11 +538,32 @@ def save_uploads(folder, scope, folder_name=None):
 
 def valid_stored_name(name):
     # unique_name adds a numeric suffix when uploading or restoring a duplicate.
+    """Validate a filename while allowing the numbered suffixes generated for duplicate
+    uploads and restores.
+    """
     base = re.sub(r"(?: \(\d+\))+(?=\.[^.]+$|$)", "", name)
     return bool(base) and secure_filename(base) == base
 
 
+def open_stored_file(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+            abort(404)
+        raise
+    source = os.fdopen(fd, "rb")
+    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+        source.close()
+        abort(404)
+    return source
+
+
 def verified_download(folder, name):
+    """Prepare a verified snapshot for an authorized download. Authenticate encrypted
+    files and check the plaintext digest before sending bytes. A mismatch returns HTTP
+    409.
+    """
     if not valid_stored_name(name):
         abort(404)
     path = folder / name
@@ -419,51 +574,94 @@ def verified_download(folder, name):
     if row is None:
         abort(409, "This file has no recorded integrity checksum.")
     # Serve the exact bytes checked, even if the stored file changes during transfer.
+    # Each active download needs a full temporary snapshot, so limit how many run at once.
     if not download_slots.acquire(blocking=False):
         abort(503, "Downloads busy. Please retry.")
     snapshot = None
+    released = False
+
+    def release_slot():
+        nonlocal released
+        if not released:
+            released = True
+            if snapshot is not None:
+                snapshot.close()
+            download_slots.release()
+
     try:
         snapshot = tempfile.TemporaryFile()
-        with path.open("rb") as source:
+        with open_stored_file(path) as source:
+            # Older files have a checksum but no GCM metadata; verify their plaintext directly.
             if row["gcm_params"] is None:
                 digest = hash_stream(source, snapshot)
             else:
                 digest = decrypt_snapshot(source, snapshot, row["gcm_params"], file_key())
-        if not secrets.compare_digest(row["sha256"], digest):
+        # Check the recovered bytes against the upload record before creating the HTTP response.
+        recorded = row["sha256"]
+        if not isinstance(recorded, str) or not recorded.isascii() or not secrets.compare_digest(recorded, digest):
             abort(409, "File integrity check failed. Download blocked.")
         size = snapshot.tell()
         snapshot.seek(0)
         response = send_file(snapshot, download_name=name, as_attachment=True,
                              conditional=False, etag=digest)
         response.content_length = size
+        # Apply the requested byte range only after the whole file has passed verification.
         response.make_conditional(request, accept_ranges=True, complete_length=size)
-        response.response = ClosingIterator(response.response, download_slots.release)
+        response.response = ClosingIterator(response.response, release_slot)
         return response
     except BaseException:
-        if snapshot is not None:
-            snapshot.close()
-        download_slots.release()
+        release_slot()
         raise
 
 
 def upload_details(scope: str, folder_name: Optional[str] = None,
                    user_id: Optional[int] = None) -> Dict[str, sqlite3.Row]:
-    query = (
-        "SELECT filename, username, uploaded_at FROM upload_log "
-        "WHERE storage_scope = ? AND folder_name IS ?"
-    )
-    params: List[object] = [scope, folder_name]
-    if user_id is not None:
-        query += " AND user_id = ?"
-        params.append(user_id)
-    query += " ORDER BY id DESC"
-    details = {}
-    for row in db().execute(query, params):
-        details.setdefault(row["filename"], row)
-    return details
+    """Look up the latest uploader and timestamp for each filename in the requested
+    location.
+    """
+    if user_id is None:
+        rows = db().execute(
+            "SELECT filename, username, uploaded_at FROM upload_log WHERE id IN ("
+            "SELECT MAX(id) FROM upload_log WHERE storage_scope=? AND folder_name IS ? "
+            "GROUP BY filename)", (scope, folder_name),
+        )
+    else:
+        rows = db().execute(
+            "SELECT filename, username, uploaded_at FROM upload_log WHERE id IN ("
+            "SELECT MAX(id) FROM upload_log WHERE storage_scope=? AND user_id=? AND folder_name IS ? "
+            "GROUP BY filename)", (scope, user_id, folder_name),
+        )
+    return {row["filename"]: row for row in rows}
+
+
+def listed_files(folder, details):
+    """Build file rows from one stat per entry and skip files removed during listing."""
+    entries = []
+    for path in folder.iterdir():
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(metadata.st_mode):
+            entries.append((path.name, metadata))
+    entries.sort(key=lambda entry: entry[1].st_mtime, reverse=True)
+    rows = []
+    for name, metadata in entries:
+        upload = details.get(name)
+        kind = kind_of(name)
+        rows.append({
+            "name": name,
+            "size": human_size(metadata.st_size),
+            "modified": datetime.fromtimestamp(metadata.st_mtime).strftime("%d %b %Y, %H:%M"),
+            "uploaded_by": upload["username"] if upload else "-",
+            "kind": kind,
+            "label": KIND_LABELS[kind],
+        })
+    return rows, sum(metadata.st_size for _, metadata in entries)
 
 
 def display_upload_time(uploaded_at: str | None) -> str:
+    """Format a stored timestamp for display using the server's local timezone."""
     if not uploaded_at:
         return "-"
     return datetime.fromisoformat(uploaded_at).astimezone().strftime(
@@ -472,6 +670,7 @@ def display_upload_time(uploaded_at: str | None) -> str:
 
 
 def human_size(n: int) -> str:
+    """Convert a byte count into a readable size for the drive interface."""
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024 or unit == "GB":
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
@@ -479,6 +678,9 @@ def human_size(n: int) -> str:
 
 
 def unique_name(folder: Path, name: str) -> str:
+    """Choose an unused filename by adding a numbered suffix before the extension when
+    needed.
+    """
     stem, dot, ext = name.rpartition(".")
     if not dot:
         stem, ext = name, ""
@@ -491,34 +693,42 @@ def unique_name(folder: Path, name: str) -> str:
 
 def move_to_trash(scope: str, folder_name: Optional[str], filename: str,
                   target: Path) -> bool:
-    if not target.is_file() or target.is_symlink():
-        return False
-    TRASH_STORAGE.mkdir(parents=True, exist_ok=True)
+    """Move the stored bytes into the recycle bin and move the integrity record to the new
+    path. Record the original location for restoration.
+    """
+    TRASH_STORAGE.mkdir(exist_ok=True)
+    if TRASH_STORAGE.is_symlink():
+        abort(503, "Recycle bin storage is unavailable.")
     conn = db()
-    cursor = conn.execute(
-        "INSERT INTO recycle_bin "
-        "(user_id, username, storage_scope, folder_name, filename, deleted_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            session["uid"], session["username"], scope, folder_name, filename,
-            datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        ),
-    )
-    trash_path = TRASH_STORAGE / str(cursor.lastrowid)
-    try:
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if target.is_symlink() or not target.is_file():
+            return False
+        cursor = conn.execute(
+            "INSERT INTO recycle_bin "
+            "(user_id, username, storage_scope, folder_name, filename, deleted_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (session["uid"], session["username"], scope, folder_name, filename,
+             datetime.now(timezone.utc).isoformat(timespec="seconds")),
+        )
+        trash_path = TRASH_STORAGE / str(cursor.lastrowid)
         conn.execute("UPDATE file_integrity SET path=? WHERE path=?",
                      (storage_key(trash_path), storage_key(target)))
         target.replace(trash_path)
-        conn.commit()
-    except (OSError, sqlite3.Error):
-        conn.rollback()
-        if trash_path.exists() and not target.exists():
+        try:
+            conn.commit()
+        except sqlite3.Error:
             trash_path.replace(target)
-        raise
+            raise
     return True
 
 
 def accessible_trash_entry(trash_id: int) -> sqlite3.Row:
+    """Find a recycle-bin item the current user may manage. Admins can also manage items
+    removed from shared folders.
+    """
+    if TRASH_STORAGE.is_symlink():
+        abort(503, "Recycle bin storage is unavailable.")
     if session.get("role") == "admin":
         entry = db().execute(
             "SELECT * FROM recycle_bin WHERE id = ? "
@@ -545,6 +755,7 @@ KIND_LABELS = {
 
 
 def kind_of(name: str) -> str:
+    """Choose a display category from the filename extension for the file list."""
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
     groups = {
         "image": {"png", "jpg", "jpeg", "gif", "webp", "svg"},
@@ -563,6 +774,9 @@ def kind_of(name: str) -> str:
 
 
 def login_required(view):
+    """Wrap a route so it requires a signed-in account. Refresh its role and workspace
+    from SQLite on each request.
+    """
     @wraps(view)
     def wrapper(*a, **kw):
         if "uid" not in session:
@@ -582,6 +796,7 @@ def login_required(view):
 
 
 def personal_drive_required(view):
+    """Wrap a personal-drive route so signed-in workspace-only users receive HTTP 403."""
     @wraps(view)
     @login_required
     def wrapper(*a, **kw):
@@ -593,6 +808,9 @@ def personal_drive_required(view):
 
 
 def admin_required(view):
+    """Wrap an administrative route so only accounts with the current admin role can
+    enter.
+    """
     @wraps(view)
     @login_required
     def wrapper(*a, **kw):
@@ -604,14 +822,20 @@ def admin_required(view):
 
 
 def csrf_token() -> str:
+    """Create or reuse the session token that forms and upload requests send back to
+    Flask.
+    """
     if "csrf" not in session:
         session["csrf"] = secrets.token_hex(16)
     return session["csrf"]
 
 
 def check_csrf():
+    """Compare the token in the form or X-CSRF header with the signed session. Reject a
+    missing or incorrect token with HTTP 400.
+    """
     sent = request.headers.get("X-CSRF") or request.form.get("csrf", "")
-    if not sent or not secrets.compare_digest(sent, session.get("csrf", "")):
+    if not sent or not sent.isascii() or not secrets.compare_digest(sent, session.get("csrf", "")):
         abort(400, "Bad CSRF token")
 
 
@@ -620,35 +844,63 @@ app.jinja_env.globals["csrf_token"] = csrf_token
 
 @app.after_request
 def security_headers(resp):
+    """Add browser instructions to prevent framing and MIME sniffing, suppress referrers
+    and disable caching.
+    """
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; object-src 'none'; base-uri 'none'; "
+        "frame-ancestors 'none'; form-action 'self'"
+    )
+    if request.endpoint != "static":
+        resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+@app.errorhandler(413)
+def request_too_large(error):
+    if request.endpoint in {"upload", "upload_shared"}:
+        return jsonify(error=error.description), 413
+    return error
 
 
 # ---------- routes ----------
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    """Show the login page on GET. On POST, check CSRF and submission limits, verify the
+    password hash and start a fresh session on success.
+    """
     if request.method == "POST":
         check_csrf()
         username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
         now = int(time.time())
         conn = db()
+        retry_after = 0
         with conn:
             conn.execute("DELETE FROM login_attempts WHERE expires <= ?", (now,))
             for bucket, limit in [("ip:" + (request.remote_addr or ""), 30),
                                   ("account:" + hashlib.sha256(username.encode()).hexdigest(), 10)]:
-                count = conn.execute("SELECT attempts FROM login_attempts WHERE bucket=?", (bucket,)).fetchone()
-                if count and count[0] >= limit:
-                    abort(429, "Too many sign-in attempts. Try again later.")
+                row = conn.execute("SELECT attempts, expires FROM login_attempts WHERE bucket=?",
+                                   (bucket,)).fetchone()
+                if row and row["attempts"] >= limit:
+                    retry_after = row["expires"] - now
+                    break
                 conn.execute("INSERT INTO login_attempts VALUES (?, ?, 1) ON CONFLICT(bucket) "
                              "DO UPDATE SET attempts=attempts+1", (bucket, now + 300))
-        row = db().execute(
-            "SELECT * FROM users WHERE username = ?",
+        if retry_after:
+            return render_template("login.html", login_error="Too many attempts. Please try again later."), 429, {
+                "Retry-After": str(retry_after)
+            }
+        row = conn.execute(
+            "SELECT id, username, role, workspace_folder, password_hash FROM users WHERE username = ?",
             (username,),
         ).fetchone()
-        if row and check_password_hash(row["password_hash"], request.form.get("password", "")):
+        password_ok = check_password_hash(row["password_hash"] if row else DUMMY_PASSWORD_HASH, password)
+        if row and password_ok:
+            # Discard the pre-login session before recording the authenticated user.
             session.clear()
             session["uid"] = row["id"]
             session["username"] = row["username"]
@@ -661,6 +913,7 @@ def login():
 
 @app.route("/logout", methods=["POST"])
 def logout():
+    """Validate the sign-out request, clear the session and redirect to the login page."""
     check_csrf()
     session.clear()
     return redirect(url_for("login"))
@@ -669,35 +922,29 @@ def logout():
 @app.route("/")
 @login_required
 def index():
+    """Render My Drive with personal files and usage, or redirect a workspace user to
+    their assigned shared folder.
+    """
     if session.get("role") == "workspace":
         return redirect(
             url_for("shared_drive", folder_path=assigned_workspace_folder())
         )
-    files = []
     details = upload_details("personal", user_id=session["uid"])
-    for p in sorted(user_dir().iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-        if p.is_file():
-            st = p.stat()
-            upload = details.get(p.name)
-            files.append({
-                "name": p.name,
-                "size": human_size(st.st_size),
-                "modified": datetime.fromtimestamp(st.st_mtime).strftime("%d %b %Y, %H:%M"),
-                "uploaded_by": upload["username"] if upload else "-",
-                "kind": kind_of(p.name),
-                "label": KIND_LABELS[kind_of(p.name)],
-            })
-    used = sum(f.stat().st_size for f in user_dir().iterdir() if f.is_file())
+    files, used = listed_files(user_dir(), details)
     return render_template(
         "index.html", files=files, used=human_size(used), username=session["username"],
         is_admin=session.get("role") == "admin",
         shared_folders=shared_folder_names() if session.get("role") == "admin" else [],
+        upload_limit=app.config["MAX_CONTENT_LENGTH"],
     )
 
 
 @app.route("/admin", methods=["GET"])
 @admin_required
 def admin():
+    """Render the admin dashboard with account assignments, shared folders and the latest
+    100 upload records.
+    """
     users = db().execute(
         "SELECT id, username, role, workspace_folder FROM users ORDER BY username"
     ).fetchall()
@@ -727,6 +974,9 @@ def admin():
 @app.route("/admin/users", methods=["POST"])
 @admin_required
 def create_user():
+    """Create a workspace account from the admin form after validating its name, password
+    and assigned folder. Store a password hash.
+    """
     check_csrf()
     username = request.form.get("username", "").strip()
     password = request.form.get("password", "")
@@ -757,6 +1007,9 @@ def create_user():
 @app.route("/admin/users/<int:user_id>/workspace", methods=["POST"])
 @admin_required
 def assign_workspace(user_id):
+    """Assign an existing non-admin account to a shared workspace. The new assignment
+    takes effect on subsequent requests.
+    """
     check_csrf()
     folder_name = request.form.get("workspace_folder", "")
     if folder_name not in shared_folder_names():
@@ -782,12 +1035,15 @@ def assign_workspace(user_id):
 @app.route("/admin/folders", methods=["POST"])
 @admin_required
 def create_shared_folder():
+    """Create a validated top-level workspace or a subfolder of an existing shared folder."""
     check_csrf()
     name = request.form.get("name", "").strip()
     parent_folder = request.form.get("parent_folder", "").strip()
     if not name or len(name) > 50 or secure_filename(name) != name:
         flash("Folder names must be 1–50 characters and use letters, numbers, dots, underscores or hyphens.")
         return redirect(url_for("admin"))
+    if SHARED_STORAGE.is_symlink():
+        abort(404)
     parent = shared_folder(parent_folder) if parent_folder else SHARED_STORAGE
     target = parent / name
     try:
@@ -803,6 +1059,9 @@ def create_shared_folder():
 @app.route("/shared/<path:folder_path>")
 @login_required
 def shared_drive(folder_path):
+    """Authorize access to a shared path and render its files, subfolders, uploader
+    details and navigation trail.
+    """
     if session.get("role") not in {"admin", "workspace"}:
         abort(403)
     workspace_root = None
@@ -813,32 +1072,23 @@ def shared_drive(folder_path):
     folder = shared_folder(folder_path)
     subfolders = subfolder_names(folder_path)
     details = upload_details("shared", folder_name=folder_path)
-    files = []
-    paths = (p for p in folder.iterdir() if not p.is_symlink() and p.is_file())
-    for p in sorted(paths, key=lambda x: x.stat().st_mtime, reverse=True):
-        st = p.stat()
-        kind = kind_of(p.name)
-        upload = details.get(p.name)
-        files.append({
-            "name": p.name,
-            "size": human_size(st.st_size),
-            "modified": datetime.fromtimestamp(st.st_mtime).strftime("%d %b %Y, %H:%M"),
-            "uploaded_by": upload["username"] if upload else "-",
-            "kind": kind,
-            "label": KIND_LABELS[kind],
-        })
+    files, _ = listed_files(folder, details)
     return render_template(
         "shared.html", files=files, folder_path=folder_path,
         subfolders=subfolders,
         breadcrumbs=folder_breadcrumbs(folder_path, workspace_root),
         username=session["username"], is_admin=session.get("role") == "admin",
         can_upload=session.get("role") in {"admin", "workspace"},
+        upload_limit=app.config["MAX_CONTENT_LENGTH"],
     )
 
 
 @app.route("/trash")
 @login_required
 def recycle_bin():
+    """Render deleted items visible to this account, including their original location,
+    deletion time and stored size.
+    """
     if session.get("role") == "admin":
         entries = db().execute(
             "SELECT * FROM recycle_bin WHERE storage_scope = 'shared' "
@@ -880,6 +1130,9 @@ def recycle_bin():
 @app.route("/trash/<int:trash_id>/restore", methods=["POST"])
 @login_required
 def restore_from_trash(trash_id):
+    """Return an authorized recycled file to its original folder and update its integrity
+    record. Use a numbered name if the original is taken.
+    """
     check_csrf()
     db().execute("BEGIN IMMEDIATE")
     entry = accessible_trash_entry(trash_id)
@@ -890,6 +1143,8 @@ def restore_from_trash(trash_id):
         destination_folder = user_dir()
     else:
         destination_folder = shared_folder(entry["folder_name"])
+    if not valid_stored_name(entry["filename"]):
+        abort(409, "The recycled file has an invalid name.")
     filename = unique_name(destination_folder, entry["filename"])
     destination = destination_folder / filename
     trashed_file.replace(destination)
@@ -900,6 +1155,7 @@ def restore_from_trash(trash_id):
         db().commit()
     except sqlite3.Error:
         db().rollback()
+        # If saving the restored location fails, put the file back where its database record points.
         destination.replace(trashed_file)
         raise
     flash(f"{filename} restored.")
@@ -909,17 +1165,36 @@ def restore_from_trash(trash_id):
 @app.route("/trash/<int:trash_id>/delete", methods=["POST"])
 @login_required
 def permanently_delete_from_trash(trash_id):
+    """Remove an authorized recycled file and its associated integrity and recycle-bin
+    records.
+    """
     check_csrf()
     db().execute("BEGIN IMMEDIATE")
     entry = accessible_trash_entry(trash_id)
     trashed_file = TRASH_STORAGE / str(entry["id"])
     if trashed_file.is_symlink():
         abort(404)
-    db().execute("DELETE FROM file_integrity WHERE path=?", (storage_key(trashed_file),))
-    if trashed_file.exists():
-        trashed_file.unlink()
-    db().execute("DELETE FROM recycle_bin WHERE id = ?", (entry["id"],))
-    db().commit()
+    conn = db()
+    conn.execute("DELETE FROM file_integrity WHERE path=?", (storage_key(trashed_file),))
+    conn.execute("DELETE FROM recycle_bin WHERE id = ?", (entry["id"],))
+    if trashed_file.is_file():
+        pending = Path(tempfile.mkdtemp(prefix=".purge-", dir=TRASH_STORAGE))
+        backup = pending / "file"
+        try:
+            trashed_file.replace(backup)
+        except OSError:
+            pending.rmdir()
+            raise
+        try:
+            conn.commit()
+        except sqlite3.Error:
+            backup.replace(trashed_file)
+            pending.rmdir()
+            raise
+        backup.unlink()
+        pending.rmdir()
+    else:
+        conn.commit()
     flash(f"{entry['filename']} permanently deleted.")
     return redirect(url_for("recycle_bin"))
 
@@ -927,6 +1202,9 @@ def permanently_delete_from_trash(trash_id):
 @app.route("/shared/<path:folder_path>/upload", methods=["POST"])
 @login_required
 def upload_shared(folder_path):
+    """Authorize the shared destination and check CSRF before passing the files to the
+    common upload handler.
+    """
     if session.get("role") == "workspace":
         if not workspace_can_access(folder_path):
             abort(403)
@@ -939,6 +1217,7 @@ def upload_shared(folder_path):
 @app.route("/shared/<path:folder_path>/download/<path:name>")
 @login_required
 def download_shared(folder_path, name):
+    """Check the caller's role and workspace before requesting a verified file download."""
     if session.get("role") not in {"admin", "workspace"}:
         abort(403)
     if session.get("role") == "workspace" and not workspace_can_access(folder_path):
@@ -949,6 +1228,9 @@ def download_shared(folder_path, name):
 @app.route("/shared/<path:folder_path>/delete/<path:name>", methods=["POST"])
 @admin_required
 def delete_shared(folder_path, name):
+    """Handle an admin's request to move a shared file to the recycle bin after validating
+    CSRF and the filename.
+    """
     check_csrf()
     if not valid_stored_name(name):
         abort(404)
@@ -960,6 +1242,9 @@ def delete_shared(folder_path, name):
 @app.route("/upload", methods=["POST"])
 @personal_drive_required
 def upload():
+    """Check CSRF and submit the files to the common upload handler for this user's
+    personal drive.
+    """
     check_csrf()
     return save_uploads(user_dir(), "personal")
 
@@ -967,12 +1252,16 @@ def upload():
 @app.route("/download/<path:name>")
 @personal_drive_required
 def download(name):
+    """Serve a verified file from the signed-in user's personal storage directory."""
     return verified_download(user_dir(), name)
 
 
 @app.route("/delete/<path:name>", methods=["POST"])
 @personal_drive_required
 def delete(name):
+    """Validate a personal-drive deletion request and move the selected file to the
+    recycle bin.
+    """
     check_csrf()
     if not valid_stored_name(name):
         abort(404)
@@ -1042,4 +1331,4 @@ if __name__ == "__main__":
         print(f"Krav-Bondanh -> storage: {STORAGE}")
         print(f"                 database: {DB_PATH}")
         print(f"                 listening on http://{host}:{port}")
-        serve(app, host=host, port=port, max_request_body_size=2 * 1024 ** 3)
+        serve(app, host=host, port=port, max_request_body_size=MAX_UPLOAD_BYTES)

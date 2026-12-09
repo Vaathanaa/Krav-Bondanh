@@ -35,11 +35,11 @@
     {% endfor %}
     <div class="quota">
       <b>{{ used }} used</b>
-      Transfers go through the VPN tunnel
+      For remote access, connect through Tailscale
     </div>
   </aside>
 
-  <main id="main" data-csrf="{{ csrf_token() }}" data-upload-url="{{ url_for('upload') }}">
+  <main id="main" data-csrf="{{ csrf_token() }}" data-upload-limit="{{ upload_limit }}" data-upload-url="{{ url_for('upload') }}">
     <div class="drop" id="drop">Drop files to upload</div>
     <div class="drive-heading">
       <h2>My Drive <span class="count">{{ files|length }} file{{ 's' if files|length != 1 else '' }}</span></h2>
@@ -49,7 +49,7 @@
         <form class="folder-popover" method="post" action="{{ url_for('create_shared_folder') }}">
           <input type="hidden" name="csrf" value="{{ csrf_token() }}">
           <label>Folder name
-            <input name="name" maxlength="50" pattern="[A-Za-z0-9_.-]{1,50}" required>
+            <input name="name" maxlength="50" pattern="[A-Za-z0-9_.\-]{1,50}" required>
           </label>
           <button type="submit">Create folder</button>
         </form>
@@ -64,7 +64,7 @@
         {% for folder in shared_folders %}
         <tr class="row folder-row" data-name="{{ folder|lower }}"
             data-href="{{ url_for('shared_drive', folder_path=folder) }}"
-            tabindex="0" role="link" aria-label="Open folder {{ folder }}">
+            >
           <td>
             <svg class="folder-icon" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M10 4H3.5A1.5 1.5 0 0 0 2 5.5v13A1.5 1.5 0 0 0 3.5 20h17a1.5 1.5 0 0 0 1.5-1.5v-11A1.5 1.5 0 0 0 20.5 6H11l-1-2z"></path>
@@ -72,7 +72,7 @@
             <a class="folder-name" href="{{ url_for('shared_drive', folder_path=folder) }}">{{ folder }}</a>
           </td>
           <td class="hide-m">Shared folder</td>
-          <td class="hide-m">All users</td>
+          <td class="hide-m">Admins and assigned users</td>
           <td><a class="folder-open" href="{{ url_for('shared_drive', folder_path=folder) }}">Open</a></td>
         </tr>
         {% endfor %}
@@ -129,7 +129,7 @@
   </main>
 </div>
 
-<div id="toast"><span id="msg"></span><div id="bar"></div></div>
+<div id="toast"><span id="msg" role="status" aria-live="polite"></span><progress id="bar" max="100" value="0" aria-label="Upload progress"></progress></div>
 {% endblock %}
 
 {% block scripts %}

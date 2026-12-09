@@ -8,6 +8,7 @@ from pathlib import Path
 
 import app as drive
 from werkzeug.security import generate_password_hash
+from werkzeug.test import EnvironBuilder
 
 
 class AdminFeaturesTest(unittest.TestCase):
@@ -63,6 +64,67 @@ class AdminFeaturesTest(unittest.TestCase):
             self.assertEqual(upload().status_code, 413)
             self.client.post("/trash/1/delete", data={"csrf": "test-csrf"})
             self.assertEqual(upload().status_code, 200)
+
+    def test_malformed_csrf_returns_bad_request(self):
+        self.sign_in_session(username="reader", uid=2, role="user")
+        response = self.client.post("/logout", data={"csrf": "☃"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.client.get("/").status_code, 200)
+
+    def test_non_upload_forms_have_a_small_body_limit(self):
+        response = self.client.post("/login", data={"password": "x" * (33 * 1024)})
+        self.assertEqual(response.status_code, 413)
+
+    def test_login_rejections_still_count_against_client(self):
+        form = self.login_form(self.client, "missing", "incorrect")
+        for _ in range(10):
+            self.assertEqual(self.client.post("/login", data=form).status_code, 200)
+        for _ in range(20):
+            response = self.client.post("/login", data=form)
+            self.assertEqual(response.status_code, 429)
+            self.assertGreater(int(response.headers["Retry-After"]), 0)
+        form["username"] = "different"
+        self.assertEqual(self.client.post("/login", data=form).status_code, 429)
+
+    def test_quota_rejection_returns_useful_json(self):
+        from unittest.mock import patch
+        self.sign_in_session(username="reader", uid=2, role="user")
+        with patch.object(drive, "DRIVE_QUOTA", 2):
+            response = self.client.post("/upload", headers={"X-CSRF": "test-csrf"}, data={
+                "files": (io.BytesIO(b"abc"), "three.txt"),
+                "sha256": hashlib.sha256(b"abc").hexdigest(),
+            })
+        self.assertEqual(response.status_code, 413)
+        self.assertIn("quota", response.json["error"])
+        self.assertFalse((drive.STORAGE / "2" / "three.txt").exists())
+
+    def test_download_slots_release_after_close_and_head(self):
+        self.sign_in_session(username="reader", uid=2, role="user")
+        self.client.post("/upload", headers={"X-CSRF": "test-csrf"}, data={
+            "files": (io.BytesIO(b"abc"), "sample.txt"),
+            "sha256": hashlib.sha256(b"abc").hexdigest(),
+        })
+        url = "/download/sample.txt"
+        with self.client.get(url, buffered=False) as first, self.client.get(url, buffered=False) as second:
+            self.assertEqual((first.status_code, second.status_code), (200, 200))
+            self.assertEqual(self.client.get(url).status_code, 503)
+        with self.client.head(url) as head:
+            self.assertEqual(head.status_code, 200)
+        with self.client.get(url, headers={"Range": "bytes=1-2"}, buffered=True) as response:
+            self.assertEqual(response.status_code, 206)
+            self.assertEqual(response.data, b"bc")
+
+    def test_personal_storage_cannot_be_a_symlink(self):
+        self.sign_in_session(username="reader", uid=2, role="user")
+        (drive.STORAGE / "2").symlink_to(drive.SHARED_STORAGE, target_is_directory=True)
+        self.assertEqual(self.client.get("/").status_code, 404)
+
+    def test_security_headers_and_cookie_options(self):
+        from unittest.mock import patch
+        with patch.dict(drive.app.config, {"SESSION_COOKIE_SECURE": True}):
+            response = self.client.get("/login", base_url="https://drive.test")
+        self.assertIn("Secure", response.headers["Set-Cookie"])
+        self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
 
     def test_login_protection(self):
         self.assertEqual(self.client.post("/login").status_code, 400)
@@ -293,20 +355,25 @@ class AdminFeaturesTest(unittest.TestCase):
         self.sign_in_session(username="reader", uid=2, role="user")
         original = b"private data" * 100000
         def upload():
-            return self.client.post("/upload", headers={"X-CSRF": "test-csrf"}, data={
+            with closing(EnvironBuilder(path="/upload", method="POST", headers={"X-CSRF": "test-csrf"}, data={
                 "sha256": hashlib.sha256(original).hexdigest(),
                 "files": (io.BytesIO(original), "sample.bin"),
-            })
+            })) as builder:
+                environ = builder.get_environ()
+                with environ["wsgi.input"]:
+                    return self.client.open(environ)
         self.assertEqual(upload().status_code, 200)
         stored = drive.STORAGE / "2" / "sample.bin"
         ciphertext = stored.read_bytes()
         self.assertNotIn(b"private data", ciphertext)
         backup = drive.FILE_KEY_PATH.read_bytes()
         drive.FILE_KEY_PATH.unlink()
-        self.assertEqual(self.client.get("/download/sample.bin").status_code, 503)
+        with self.client.get("/download/sample.bin") as response:
+            self.assertEqual(response.status_code, 503)
         drive.create_file_key()
         self.assertEqual(upload().status_code, 503)
-        self.assertEqual(self.client.get("/download/sample.bin").status_code, 503)
+        with self.client.get("/download/sample.bin") as response:
+            self.assertEqual(response.status_code, 503)
         drive.FILE_KEY_PATH.write_bytes(backup)
         with self.client.get("/download/sample.bin") as response:
             self.assertEqual(response.data, original)

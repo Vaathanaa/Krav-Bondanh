@@ -9,11 +9,13 @@
     <div class="brand"><span class="logo-mark">K</span>Krav-Bondanh</div>
     <h1>Sign in</h1>
     <p class="sub">Your private files, behind the VPN</p>
-    {% for m in get_flashed_messages() %}<div class="err">{{ m }}</div>{% endfor %}
-    <input name="username" placeholder="Username" autocomplete="username" required autofocus>
-    <input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+    {% if login_error %}<div class="err" role="alert">{{ login_error }}</div>{% endif %}
+    {% for m in get_flashed_messages() %}<div class="err" role="alert">{{ m }}</div>{% endfor %}
+    <label for="username">Username</label>
+    <input id="username" name="username" autocomplete="username" required autofocus>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
     <button class="go">Sign in</button>
   </form>
-  <p class="login-foot">Traffic is protected by the Tailscale tunnel</p>
 </div>
 {% endblock %}
