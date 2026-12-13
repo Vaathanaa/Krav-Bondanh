@@ -1,12 +1,15 @@
 import hashlib
 import io
+import re
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import app as drive
+from nacl.public import Box, PrivateKey, PublicKey
 from werkzeug.security import generate_password_hash
 from werkzeug.test import EnvironBuilder
 
@@ -45,17 +48,44 @@ class AdminFeaturesTest(unittest.TestCase):
         drive.app.config.update(TESTING=True, SECRET_KEY="test-secret")
         self.client = drive.app.test_client()
 
+    def encrypted_file(self, data, name, page="/"):
+        html = self.client.get(page).data
+        public_hex = re.search(rb'data-upload-key="([a-f0-9]{64})"', html)[1]
+        sender = PrivateKey.generate()
+        box = Box(sender, PublicKey(bytes.fromhex(public_hex.decode())))
+        prefix = hashlib.sha256(name.encode()).digest()[:16]
+        payload = bytearray(bytes(sender.public_key))
+        size = drive.UPLOAD_CHUNK_SIZE
+        for index, offset in enumerate(range(0, len(data) + 1, size)):
+            nonce = prefix + index.to_bytes(8, "big")
+            payload.extend(box.encrypt(data[offset:offset + size], nonce).ciphertext)
+        return io.BytesIO(payload), name
+
+    @patch.object(drive, "UPLOAD_CHUNK_SIZE", 64)
+    def test_encrypted_upload_rejects_plaintext_corruption_and_truncation(self):
+        self.sign_in_session(username="reader", uid=2, role="user")
+        data = b"x" * drive.UPLOAD_CHUNK_SIZE
+        payload = self.encrypted_file(data, "test.bin")[0].getvalue()
+        damaged = payload[:-1] + bytes([payload[-1] ^ 1])
+        for body in (data, damaged, payload[:-16], bytes(48)):
+            response = self.client.post("/upload", headers={"X-CSRF": "test-csrf"}, data={
+                "files": [self.encrypted_file(b"", "empty"), (io.BytesIO(body), "test.bin")],
+                "sha256": [hashlib.sha256(value).hexdigest() for value in (b"", data)],
+            })
+            self.assertEqual(response.status_code, 422)
+            self.assertIn("Encrypted upload", response.json["error"])
+        self.assertFalse(any(p.is_file() for p in drive.STORAGE.rglob("*")))
+
     def login_form(self, client, username, password):
         client.get("/login")
         with client.session_transaction() as session:
             return {"username": username, "password": password, "csrf": session["csrf"]}
 
     def test_quota_counts_recycled_files(self):
-        from unittest.mock import patch
         self.sign_in_session(username="reader", uid=2, role="user")
         def upload():
             return self.client.post("/upload", headers={"X-CSRF": "test-csrf"}, data={
-                "files": (io.BytesIO(b"abc"), "sample.txt"),
+                "files": self.encrypted_file(b"abc", "sample.txt"),
                 "sha256": hashlib.sha256(b"abc").hexdigest(),
             })
         with patch.object(drive, "DRIVE_QUOTA", 3):
@@ -87,11 +117,10 @@ class AdminFeaturesTest(unittest.TestCase):
         self.assertEqual(self.client.post("/login", data=form).status_code, 429)
 
     def test_quota_rejection_returns_useful_json(self):
-        from unittest.mock import patch
         self.sign_in_session(username="reader", uid=2, role="user")
         with patch.object(drive, "DRIVE_QUOTA", 2):
             response = self.client.post("/upload", headers={"X-CSRF": "test-csrf"}, data={
-                "files": (io.BytesIO(b"abc"), "three.txt"),
+                "files": self.encrypted_file(b"abc", "three.txt"),
                 "sha256": hashlib.sha256(b"abc").hexdigest(),
             })
         self.assertEqual(response.status_code, 413)
@@ -101,7 +130,7 @@ class AdminFeaturesTest(unittest.TestCase):
     def test_download_slots_release_after_close_and_head(self):
         self.sign_in_session(username="reader", uid=2, role="user")
         self.client.post("/upload", headers={"X-CSRF": "test-csrf"}, data={
-            "files": (io.BytesIO(b"abc"), "sample.txt"),
+            "files": self.encrypted_file(b"abc", "sample.txt"),
             "sha256": hashlib.sha256(b"abc").hexdigest(),
         })
         url = "/download/sample.txt"
@@ -119,8 +148,21 @@ class AdminFeaturesTest(unittest.TestCase):
         (drive.STORAGE / "2").symlink_to(drive.SHARED_STORAGE, target_is_directory=True)
         self.assertEqual(self.client.get("/").status_code, 404)
 
+    def test_private_paths_cannot_overlap_public_files_or_uploads(self):
+        public = drive.BASE / "static"
+        for setting in ("STORAGE", "KEY_PATH", "FILE_KEY_PATH", "DB_PATH"):
+            with self.subTest(setting=setting), patch.object(drive, setting, public / "private"):
+                with self.assertRaises(ValueError):
+                    drive.validate_private_paths()
+        for setting in ("KEY_PATH", "FILE_KEY_PATH", "DB_PATH"):
+            with self.subTest(setting=setting), patch.object(drive, setting, drive.STORAGE / "private"):
+                with self.assertRaises(ValueError):
+                    drive.validate_private_paths()
+        with patch.object(drive, "DB_PATH", drive.KEY_PATH):
+            with self.assertRaises(ValueError):
+                drive.validate_private_paths()
+
     def test_security_headers_and_cookie_options(self):
-        from unittest.mock import patch
         with patch.dict(drive.app.config, {"SESSION_COOKIE_SECURE": True}):
             response = self.client.get("/login", base_url="https://drive.test")
         self.assertIn("Secure", response.headers["Set-Cookie"])
@@ -241,7 +283,7 @@ class AdminFeaturesTest(unittest.TestCase):
         response = self.client.post(
             "/shared/Finance/Quarter1/upload",
             headers={"X-CSRF": "test-csrf"},
-            data={"sha256": hashlib.sha256(b"workspace data").hexdigest(), "files": (io.BytesIO(b"workspace data"), "report.txt")},
+            data={"sha256": hashlib.sha256(b"workspace data").hexdigest(), "files": self.encrypted_file(b"workspace data", "report.txt", "/shared/Finance/Quarter1")},
             content_type="multipart/form-data",
         )
         self.assertEqual(response.status_code, 200)
@@ -303,7 +345,7 @@ class AdminFeaturesTest(unittest.TestCase):
         response = self.client.post(
             "/upload",
             headers={"X-CSRF": "test-csrf"},
-            data={"sha256": hashlib.sha256(b"private data").hexdigest(), "files": (io.BytesIO(b"private data"), "private.txt")},
+            data={"sha256": hashlib.sha256(b"private data").hexdigest(), "files": self.encrypted_file(b"private data", "private.txt")},
             content_type="multipart/form-data",
         )
         self.assertEqual(response.status_code, 200)
@@ -319,9 +361,10 @@ class AdminFeaturesTest(unittest.TestCase):
         (drive.SHARED_STORAGE / "team").mkdir()
         digest = hashlib.sha256(b"good").hexdigest()
         for url in ["/upload", "/shared/team/upload"]:
+            page = url.removesuffix("upload").rstrip("/") or "/"
             for checksums in [[], [digest], [digest, "invalid"], [digest, digest]]:
                 response = self.client.post(url, headers={"X-CSRF": "test-csrf"}, data={
-                    "files": [(io.BytesIO(b"good"), "a.txt"), (io.BytesIO(b"other"), "a.txt")],
+                    "files": [self.encrypted_file(data, "a.txt", page) for data in (b"good", b"other")],
                     "sha256": checksums,
                 })
                 self.assertEqual(response.status_code, 422)
@@ -334,7 +377,7 @@ class AdminFeaturesTest(unittest.TestCase):
         self.sign_in_session(username="reader", uid=2, role="user")
         def upload(data):
             result = self.client.post("/upload", headers={"X-CSRF": "test-csrf"},
-                                      data={"sha256": hashlib.sha256(data).hexdigest(), "files": (io.BytesIO(data), "report.txt")})
+                                      data={"sha256": hashlib.sha256(data).hexdigest(), "files": self.encrypted_file(data, "report.txt")})
             self.assertEqual(result.status_code, 200)
         upload(b"original")
         self.client.post("/delete/report.txt", data={"csrf": "test-csrf"})
@@ -357,7 +400,7 @@ class AdminFeaturesTest(unittest.TestCase):
         def upload():
             with closing(EnvironBuilder(path="/upload", method="POST", headers={"X-CSRF": "test-csrf"}, data={
                 "sha256": hashlib.sha256(original).hexdigest(),
-                "files": (io.BytesIO(original), "sample.bin"),
+                "files": self.encrypted_file(original, "sample.bin"),
             })) as builder:
                 environ = builder.get_environ()
                 with environ["wsgi.input"]:
@@ -478,7 +521,7 @@ class AdminFeaturesTest(unittest.TestCase):
         response = self.client.post(
             "/shared/team/upload",
             headers={"X-CSRF": "test-csrf"},
-            data={"sha256": hashlib.sha256(b"shared data").hexdigest(), "files": (io.BytesIO(b"shared data"), "notes.txt")},
+            data={"sha256": hashlib.sha256(b"shared data").hexdigest(), "files": self.encrypted_file(b"shared data", "notes.txt", "/shared/team")},
             content_type="multipart/form-data",
         )
         self.assertEqual(response.status_code, 200)

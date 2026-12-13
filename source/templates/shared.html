@@ -28,7 +28,8 @@
   </aside>
 
   {% if can_upload %}
-  <main id="main" data-csrf="{{ csrf_token() }}" data-upload-limit="{{ upload_limit }}" data-upload-url="{{ url_for('upload_shared', folder_path=folder_path) }}">
+  <main id="main" data-csrf="{{ csrf_token() }}" data-upload-key="{{ upload_key }}"
+        data-upload-limit="{{ upload_limit }}" data-upload-url="{{ url_for('upload_shared', folder_path=folder_path) }}">
   {% else %}
   <main id="main">
   {% endif %}
@@ -143,5 +144,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+<script src="{{ url_for('static', filename='js/app.js', v='encrypted-1') }}"></script>
 {% endblock %}

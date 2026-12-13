@@ -18,6 +18,7 @@ Project layout:
 import errno
 import getpass
 import hashlib
+import hmac
 import os
 import re
 import secrets
@@ -35,6 +36,8 @@ from typing import Dict, Optional
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from nacl.exceptions import CryptoError
+from nacl.public import Box, PrivateKey, PublicKey
 from flask import (Flask, abort, flash, g, jsonify, redirect,
                    render_template, request, send_file, session,
                    url_for)
@@ -56,7 +59,25 @@ MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 2 * 1024 ** 3))
 if DRIVE_QUOTA <= 0 or MAX_UPLOAD_BYTES <= 0:
     raise ValueError("Upload and storage limits must be positive.")
 download_slots = BoundedSemaphore(2)
+UPLOAD_CHUNK_SIZE = 1024 * 1024
+UPLOAD_SECRET = secrets.token_bytes(32)
 os.umask(0o077)
+
+
+def validate_private_paths():
+    """Keep all private data out of Flask's public static tree and user uploads."""
+    public = (BASE / "static").resolve()
+    storage = STORAGE.resolve()
+    private_files = [path.resolve() for path in (KEY_PATH, FILE_KEY_PATH, DB_PATH)]
+    if any(path.is_relative_to(public) for path in [storage, *private_files]):
+        raise ValueError("Keep storage, keys and the database outside the public static directory.")
+    if any(path.is_relative_to(storage) for path in private_files):
+        raise ValueError("Keep keys and the database outside upload storage.")
+    if len(set(private_files)) != len(private_files):
+        raise ValueError("Use separate paths for the session key, file key and database.")
+
+
+validate_private_paths()
 STORAGE.mkdir(parents=True, exist_ok=True)
 if any(directory.is_symlink() for directory in (STORAGE, SHARED_STORAGE)):
     raise RuntimeError("Configure a real directory for application storage.")
@@ -317,20 +338,11 @@ def hash_stream(source, destination=None):
     return digest.hexdigest()
 
 
-def validate_key_location():
-    """Require a file-encryption key separate from upload storage, the SQLite database and
-    the Flask session key.
-    """
-    path = FILE_KEY_PATH.resolve()
-    if path.is_relative_to(STORAGE.resolve()) or path in (KEY_PATH.resolve(), DB_PATH.resolve()):
-        raise ValueError("Choose a separate encryption key file outside storage.")
-
-
 def create_file_key():
     """Generate a 32-byte AES key in a new owner-only file. Exclusive creation prevents
     replacing a key needed by existing uploads.
     """
-    validate_key_location()
+    validate_private_paths()
     fd = os.open(FILE_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as output:
         output.write(secrets.token_bytes(32))
@@ -343,7 +355,7 @@ def file_key(*, register=False):
     register the fingerprint; missing or mismatched keys block access.
     """
     try:
-        validate_key_location()
+        validate_private_paths()
         fd = os.open(FILE_KEY_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as source:
             metadata = os.fstat(source.fileno())
@@ -367,7 +379,35 @@ def file_key(*, register=False):
     return key
 
 
-def encrypt_upload(source, destination, key, max_bytes):
+def upload_private_key(folder_name=None):
+    """Scope the transfer key to this server run, signed-in session and destination."""
+    context = f"{session['uid']}\0{csrf_token()}\0{folder_name or ''}".encode()
+    return PrivateKey(hmac.digest(UPLOAD_SECRET, context, "sha256"))
+
+
+def decrypt_upload(upload, private_key):
+    """Authenticate each NaCl box before passing plaintext to the storage encryptor."""
+    source = upload.stream
+    sender = source.read(PublicKey.SIZE)
+    if len(sender) != PublicKey.SIZE:
+        raise CryptoError("Missing upload key")
+    box = Box(private_key, PublicKey(sender))
+    prefix = hashlib.sha256(upload.filename.encode()).digest()[:16]
+    index = 0
+    # A short final record is required even for empty files and exact multiples.
+    # Dropping a whole record or reordering records must fail authentication.
+    while True:
+        record = source.read(UPLOAD_CHUNK_SIZE + 16)
+        if len(record) < 16:
+            raise CryptoError("Incomplete upload")
+        chunk = box.decrypt(record, prefix + index.to_bytes(8, "big"))
+        yield chunk
+        if len(chunk) < UPLOAD_CHUNK_SIZE:
+            return
+        index += 1
+
+
+def encrypt_upload(chunks, destination, key, max_bytes):
     """Hash the incoming plaintext and write AES-256-GCM ciphertext to staging. Return the
     plaintext SHA-256 and the fresh nonce plus authentication tag.
     """
@@ -375,7 +415,7 @@ def encrypt_upload(source, destination, key, max_bytes):
     nonce = secrets.token_bytes(12)
     encryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
     digest = hashlib.sha256()
-    while chunk := source.read(1024 * 1024):
+    for chunk in chunks:
         max_bytes -= len(chunk)
         if max_bytes < 0:
             abort(413, "Drive storage quota exceeded.")
@@ -478,6 +518,7 @@ def save_uploads(folder, scope, folder_name=None):
         return jsonify(error="Each file requires a SHA-256 checksum."), 422
 
     key = file_key(register=True)
+    transfer_key = upload_private_key(folder_name)
     saved = []
     staging = STORAGE / ".incoming"
     staging.mkdir(mode=0o700, exist_ok=True)
@@ -494,9 +535,13 @@ def save_uploads(folder, scope, folder_name=None):
                 return jsonify(error="Invalid filename."), 422
             # Use the batch index so files with identical names get separate temporary copies.
             staged = Path(batch) / str(index)
-            with staged.open("wb") as output:
-                digest, params = encrypt_upload(upload.stream, output, key, remaining)
-                remaining -= output.tell()
+            try:
+                with staged.open("wb") as output:
+                    chunks = decrypt_upload(upload, transfer_key)
+                    digest, params = encrypt_upload(chunks, output, key, remaining)
+                    remaining -= output.tell()
+            except CryptoError:
+                return jsonify(error="Encrypted upload failed verification. Reload and retry."), 422
             # Compare against the digest Chrome sent. Reject the entire selection before publishing any file.
             if not secrets.compare_digest(digest, expected.lower()):
                 return jsonify(error="Upload checksum mismatch.", filename=name), 422
@@ -935,6 +980,7 @@ def index():
         "index.html", files=files, used=human_size(used), username=session["username"],
         is_admin=session.get("role") == "admin",
         shared_folders=shared_folder_names() if session.get("role") == "admin" else [],
+        upload_key=bytes(upload_private_key().public_key).hex(),
         upload_limit=app.config["MAX_CONTENT_LENGTH"],
     )
 
@@ -1079,6 +1125,7 @@ def shared_drive(folder_path):
         breadcrumbs=folder_breadcrumbs(folder_path, workspace_root),
         username=session["username"], is_admin=session.get("role") == "admin",
         can_upload=session.get("role") in {"admin", "workspace"},
+        upload_key=bytes(upload_private_key(folder_path).public_key).hex(),
         upload_limit=app.config["MAX_CONTENT_LENGTH"],
     )
 

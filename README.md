@@ -49,7 +49,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 ~~~
 
-Flask serves the routes and pages, Werkzeug provides password and filename helpers, Waitress runs the HTTP server, and cryptography provides AES-GCM. Python includes the SQLite driver, the SHA-256 implementation and the test framework. Browser-side hashing is bundled under static/js/vendor/.
+Flask serves the routes and pages, Werkzeug provides password and filename helpers, Waitress runs the HTTP server, and cryptography provides AES-GCM. Python includes the SQLite driver, the SHA-256 implementation and the test framework. PyNaCl decrypts uploads. The browser uses the bundled TweetNaCl.js 1.0.3 and js-sha256 libraries under static/js/vendor/.
 
 ### 3. Initialize a fresh installation or restore existing data
 
@@ -94,7 +94,7 @@ Run the application from `source/`.
 | `source/app.py` | Main Flask routes, authorization, file handling, encryption and administration commands. |
 | `source/requirements.txt` | Python packages installed on the host. |
 | `source/templates/`, `source/static/css/` | Login, personal drive, shared folders, admin and recycle-bin screens and styling. |
-| `source/static/js/app.js`, `upload-checksum.js` in the same directory | Browser upload and progress display, plus a worker that hashes each file in 1 MiB chunks. |
+| `source/static/js/app.js`, `encrypt-upload.js` in the same directory | Browser upload and progress display, plus a worker that hashes and encrypts each file in 1 MiB chunks. |
 | `source/storage/` | Personal directories keyed by user ID, shared workspaces, temporary encrypted upload staging and the recycle bin. |
 | `source/users.db` | Accounts, password hashes, upload history, integrity metadata and recycle-bin records. |
 | `source/file-encryption.key`, `source/secret.key` | Separate keys for encrypted file contents and Flask session signing. Keep them out of version control. |
@@ -124,11 +124,23 @@ Run the application from `source/`.
 ## Security notes
 
 - **In transit:** Tailscale protects portal traffic between the Mac and the Linux host.
-- **Upload verification:** The browser hashes each selected file in 1 MiB chunks
-  in a background worker. Flask independently hashes the received bytes and
-  verifies the entire selection before saving files. API clients must send one
-  multipart `sha256` field per `files` field, in the same order. A missing,
-  malformed, or mismatched checksum returns HTTP 422.
+- **Upload encryption:** The browser encrypts each file before sending it to a
+  personal or shared folder. The server receives the encrypted request, verifies
+  and decrypts each chunk in memory, and stages it under the separate AES-256-GCM
+  storage key. It reports success only after all SHA-256 checks pass and the
+  batch is saved. The server can read the file. The filename, size information
+  and SHA-256 remain visible inside the HTTP tunnel, as do download contents.
+  Use the trusted Tailscale path or HTTPS to protect the page and its public key.
+- **Upload API:** Read the session and folder public key from `data-upload-key`
+  on the drive page (hex). Reload after a server restart. The documented
+  single-process Waitress server generates a fresh transfer secret on startup.
+  Send a fresh NaCl box key pair's 32-byte public key followed by authenticated
+  ciphertext records in each multipart `files` field. Each record encrypts
+  1 MiB with Curve25519-XSalsa20-Poly1305, except for a required shorter last
+  record (empty for exact multiples). Its nonce is the first 16 bytes of the
+  UTF-8 filename's SHA-256 followed by the zero-based 8-byte big-endian record
+  index. Include one plaintext SHA-256 hex digest per file in matching order
+  as `sha256`. Plaintext, malformed records and checksum failures return HTTP 422.
 - **Stored-file integrity:** Personal and shared uploads get a SHA-256 checksum
   in SQLite. Downloads verify the full file before returning any bytes. A
   missing checksum or mismatch returns HTTP 409. Recycle-bin moves and
@@ -150,7 +162,7 @@ Run the application from `source/`.
   key securely and separately from storage and SQLite. Recovery requires
   restoring the original key, database and files from compatible backups.
   Verify recovery by downloading a known file and comparing its SHA-256.
-  Plaintext may be present in OS temporary files during uploads and downloads;
+  Plaintext may be present in OS temporary files during verified downloads;
   use an encrypted temporary volume if those files are in scope.
 - Keep `storage/`, `users.db` and `secret.key` outside the web root (they are
   already ignored by git).
@@ -187,7 +199,7 @@ The automated suite exercises the Flask application using temporary test data. T
 | Symptom | What to check |
 |---|---|
 | Peer ping succeeds but the browser times out | Verify Waitress is running on the server’s Tailscale IP. Check tailnet port policy and the host firewall. |
-| Login loads but uploads fail | Check the browser checksum message, available disk space, service-account write permissions and encryption key availability. |
+| Login loads but uploads fail | Reload the page to refresh the upload key. Check the browser error message, available disk space, service-account write permissions and encryption key availability. |
 | Files appear missing after a move | Run `app.py where` with the same environment as the server. Check `STORAGE_DIR` and `DB_PATH`; use absolute paths for overrides. |
 | Download reports HTTP 409 or 503 | A 409 indicates missing or failed integrity verification. A missing or incorrect file key can cause 503. Restore the matching data and original key from a trusted backup. |
 | Local development on the Mac | Use a Mac-created virtual environment and `HOST=127.0.0.1 PORT=8000 python app.py` for a loopback-only run. Use the Linux host’s tailnet address to test remote access. |

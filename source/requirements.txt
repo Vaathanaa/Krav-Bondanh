@@ -3,3 +3,4 @@ Flask>=3.1
 Werkzeug>=3.0
 waitress>=3.0
 cryptography>=46
+PyNaCl>=1.6,<2

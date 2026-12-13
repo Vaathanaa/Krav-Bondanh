@@ -1,0 +1,14 @@
+# Local signing and encryption keys, account data, and uploaded files
+*.key
+users.db
+users.db-*
+/source/storage/*
+!/source/storage/.gitkeep
+.env
+.env.local
+
+# Python environments and bytecode
+venv/
+.venv/
+__pycache__/
+*.py[cod]
