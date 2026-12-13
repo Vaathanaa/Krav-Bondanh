@@ -49,7 +49,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 ~~~
 
-Flask serves the routes and pages, Werkzeug provides password and filename helpers, Waitress runs the HTTP server, and cryptography provides AES-GCM. Python includes the SQLite driver, the SHA-256 implementation and the test framework. PyNaCl decrypts uploads. The browser uses the bundled TweetNaCl.js 1.0.3 and js-sha256 libraries under static/js/vendor/.
+Flask serves the routes and pages, Werkzeug provides password and filename helpers, Waitress runs the HTTP server, and cryptography provides AES-GCM. Python includes the SQLite driver and the SHA-256 implementation. PyNaCl decrypts uploads. The browser uses the bundled TweetNaCl.js 1.0.3 and js-sha256 libraries under static/js/vendor/.
 
 ### 3. Initialize a fresh installation or restore existing data
 
@@ -98,7 +98,6 @@ Run the application from `source/`.
 | `source/storage/` | Personal directories keyed by user ID, shared workspaces, temporary encrypted upload staging and the recycle bin. |
 | `source/users.db` | Accounts, password hashes, upload history, integrity metadata and recycle-bin records. |
 | `source/file-encryption.key`, `source/secret.key` | Separate keys for encrypted file contents and Flask session signing. Keep them out of version control. |
-| `source/tests/test_admin.py` | Application tests for accounts, roles, uploads, integrity, encryption, recovery and restores. |
 
 ## What the app includes
 
@@ -188,11 +187,10 @@ Each personal drive and shared workspace has a 10 GiB quota including its recycl
 From `source/` with the Ubuntu virtual environment installed:
 
 ~~~bash
-.venv/bin/python -m unittest discover -s tests -p test_admin.py -v
 .venv/bin/python app.py where
 ~~~
 
-The automated suite exercises the Flask application using temporary test data. To verify the actual tunnel and browser flow, upload a disposable file from the Mac, download a fresh copy and run `shasum -a 256` on both. The two plaintext digests should match. Repeat the download after a recycle-bin restore. A stored ciphertext file has different bytes on disk.
+To verify the actual tunnel and browser flow, upload a disposable file from the Mac, download a fresh copy and run `shasum -a 256` on both. The two plaintext digests should match. Repeat the download after a recycle-bin restore. A stored ciphertext file has different bytes on disk.
 
 ## Troubleshooting
 
