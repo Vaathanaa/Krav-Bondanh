@@ -24,7 +24,7 @@ Open the [editable Draw.io file](output/Krav-Bondanh.drawio) in diagrams.net. It
 | [Upload](output/Krav-Bondanh-Upload.png) | Where TLS ends, when Flask compares SHA-256 and why a failed check stops the whole batch. |
 | [Download](output/Krav-Bondanh-Download.png) | How Flask verifies a stored file before sending it over HTTPS. |
 
-The [project report (PDF)](output/pdf/Krav-Bondanh-Project-Report.pdf) follows a 35-byte file through a successful transfer and a failed integrity check. The [editable Word report](docs/Krav-Bondanh-Final-Project-Report.docx) includes the recovery exercise and a plan for testing the live connection.
+The [project report (PDF)](output/pdf/Krav-Bondanh-Project-Report.pdf) follows a 35-byte file through a successful transfer and a failed integrity check.
 
 ## What happens during an upload
 
