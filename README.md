@@ -14,6 +14,28 @@ Mac browser  ── HTTPS inside Tailscale's WireGuard tunnel ──>  Tailscale
 
 The browser handles TLS automatically. Tailscale Serve ends the HTTPS connection on the Linux host and forwards the request to Flask on the same machine. No transfer key setup, browser extension or Node.js installation is required. The user still signs in with a drive account.
 
+## Diagrams and reports
+
+Open the [editable Draw.io file](output/Krav-Bondanh.drawio) in diagrams.net. Its three pages follow a file from the Mac to the Arch host and back.
+
+| Page | What to look for |
+|---|---|
+| [Overview](output/Krav-Bondanh-Overview.png) | How a user connects, signs in and chooses an action. |
+| [Upload](output/Krav-Bondanh-Upload.png) | Where TLS ends, when Flask compares SHA-256 and why a failed check stops the whole batch. |
+| [Download](output/Krav-Bondanh-Download.png) | How Flask verifies a stored file before sending it over HTTPS. |
+
+The [project report (PDF)](output/pdf/Krav-Bondanh-Project-Report.pdf) follows a 35-byte file through a successful transfer and a failed integrity check. The [editable Word report](docs/Krav-Bondanh-Final-Project-Report.docx) includes the recovery exercise and a plan for testing the live connection.
+
+## What happens during an upload
+
+1. The user connects to Tailscale, opens the drive’s HTTPS address and signs in. The browser verifies the server certificate and handles TLS automatically.
+2. A browser worker reads the file in 1 MiB chunks and calculates one SHA-256 checksum. The browser sends the original file and checksum over HTTPS inside the WireGuard tunnel.
+3. Tailscale Serve ends TLS on Arch. It sends the request to Waitress on the same host. Flask checks the session, folder access and CSRF token.
+4. Flask hashes the received bytes while writing an encrypted temporary file with AES-256-GCM. Each file gets a fresh nonce. The server keeps the storage key.
+5. Once every checksum matches and the drive has room, Flask saves the encrypted files and records their checksums, nonces and authentication tags in SQLite. A checksum mismatch rejects the batch with HTTP 422.
+
+On download, Flask decrypts the stored file, verifies the authentication tag and checks the SHA-256 digest before it sends the file. Tailscale Serve returns the verified bytes to the browser over HTTPS.
+
 ## Update an existing Arch host
 
 Stop the old app and back up the database, storage and original encryption key together outside the checkout. Read [Updating an existing server checkout](#updating-an-existing-server-checkout) if you have an older checkout with tracked data. Preserve the service's existing data paths and key. **Skip key initialization when upgrading.**
@@ -128,7 +150,7 @@ Run the application from `source/`.
 - `secure_filename` on every path + traversal check on download/delete.
 - CSRF tokens on every state-changing request and HttpOnly, SameSite session cookies with Secure enabled by default.
 - Security headers: `nosniff`, `X-Frame-Options: DENY`, `no-referrer`, `no-store`.
-- 2 GB upload limit, unique filename handling (`report (1).pdf`).
+- 2 GiB request limit including multipart overhead, unique filename handling (`report (1).pdf`).
 - Drag-and-drop upload with progress bar, live search, file-type icons.
 
 ## Security notes
@@ -164,7 +186,7 @@ Run the application from `source/`.
 
 ### Updating an existing server checkout
 
-An earlier deployment commit removed previously tracked runtime files. **Before the first pull of this update, stop the app and back up the current SQLite database, storage directory and encryption key outside the checkout.** Keep the backup private. After pulling, point `DB_PATH`, `STORAGE_DIR`, `FILE_KEY_PATH` and `SESSION_KEY_PATH` at private paths outside Git. Use a fresh session key. Preserve the original file key with the matching data until you can migrate those files safely. Verify a known download with its original SHA-256 before retiring the backup.
+An earlier deployment commit removed previously tracked runtime files. **Before the first pull of this update, stop the app and back up the current SQLite database, storage directory and encryption key outside the checkout.** Keep the backup private. If you move the saved data outside Git, restore the matching files there and set `DB_PATH`, `STORAGE_DIR`, `FILE_KEY_PATH` and `SESSION_KEY_PATH` before starting the server. Use a fresh session key. Preserve the original file key with the matching data until you can migrate those files safely. Verify a known download with its original SHA-256 before retiring the backup.
 
 ## Deployment security
 
@@ -179,11 +201,13 @@ Each personal drive and shared workspace has a 10 GiB quota including its recycl
 
 ## Verify the application
 
-From `source/` with the Ubuntu virtual environment installed:
+To inspect the configured paths, run this from `source/` with the Ubuntu virtual environment installed.
 
 ~~~bash
 .venv/bin/python app.py where
 ~~~
+
+Local Chrome checks used a test HTTPS proxy. They verified uploads and downloads in personal and shared folders. A one-byte change to the encrypted sample caused HTTP 409. Restoring the original encrypted copy made the download succeed again.
 
 To verify the actual tunnel and browser flow, upload a disposable file from the Mac, download a fresh copy and run `shasum -a 256` on both. The two plaintext digests should match. Repeat the download after a recycle-bin restore. A stored ciphertext file has different bytes on disk.
 
