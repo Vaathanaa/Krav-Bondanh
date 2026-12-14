@@ -23,17 +23,17 @@
   const search = document.getElementById("q");
 
   /* ---------- upload ---------- */
-  const workerUrl = new URL("encrypt-upload.js", document.currentScript.src);
+  const workerUrl = new URL("upload-checksum.js", document.currentScript.src);
   let uploading = false;
 
-  function encryptFile(worker, file) {
+  function checksum(worker, file) {
     return new Promise((resolve, reject) => {
       worker.onerror = reject;
       worker.onmessage = ({ data }) => {
-        if (data.ciphertext) resolve(data);
+        if (data.checksum) resolve(data.checksum);
         else bar.value = data.percent;
       };
-      worker.postMessage({ file, uploadKey: main.dataset.uploadKey });
+      worker.postMessage(file);
     });
   }
 
@@ -43,11 +43,7 @@
     toast.classList.add("visible");
     bar.value = 0;
     const limit = Number(main.dataset.uploadLimit);
-    const encryptedSize = files.reduce((total, file) => {
-      const records = Math.floor(file.size / (1024 * 1024)) + 1;
-      return total + file.size + 32 + 16 * records;
-    }, 0);
-    if (encryptedSize >= limit) {
+    if (files.reduce((total, file) => total + file.size, 0) >= limit) {
       msg.textContent = "This selection exceeds the upload limit. Choose fewer or smaller files.";
       picker.value = "";
       return;
@@ -61,13 +57,12 @@
       worker = new Worker(workerUrl);
       for (const file of files) {
         bar.value = 0;
-        msg.textContent = "Encrypting " + file.name;
-        const { ciphertext, checksum, filename } = await encryptFile(worker, file);
-        fd.append("sha256", checksum);
-        fd.append("files", ciphertext, filename);
+        msg.textContent = "Calculating SHA-256 for " + file.name;
+        fd.append("sha256", await checksum(worker, file));
+        fd.append("files", file);
       }
     } catch {
-      msg.textContent = "Could not encrypt files. Reload the page and retry.";
+      msg.textContent = "Could not calculate the checksum. Select the files and retry.";
       uploading = false;
       newBtn.disabled = false;
       return;
@@ -81,12 +76,12 @@
     xhr.responseType = "json";
 
     bar.value = 0;
-    msg.textContent = "Uploading " + files.length + " encrypted file(s)";
+    msg.textContent = "Uploading " + files.length + " file(s)";
 
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) bar.value = 100 * e.loaded / e.total;
     };
-    xhr.upload.onload = () => { msg.textContent = "Decrypting, verifying and saving files…"; };
+    xhr.upload.onload = () => { msg.textContent = "Verifying and saving files…"; };
     xhr.onload = () => {
       const type = xhr.getResponseHeader("Content-Type") || "";
       if (xhr.status === 200 && type.includes("application/json") && xhr.response?.saved) {

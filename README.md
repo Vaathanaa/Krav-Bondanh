@@ -1,92 +1,100 @@
 # Krav-Bondanh — private file sharing over Tailscale
 
-Krav-Bondanh is a Python file drive with private folders, shared workspaces and a recycle bin. In the project deployment, the **Mac is the client** and **Arch Linux is the host**. The ISP uses carrier-grade NAT (CGNAT): forwarding a port on the subscriber router alone cannot create an inbound mapping on the ISP router. Both devices join the same Tailscale network, so the Mac can reach the host without publishing the web application on the internet. The Ubuntu instructions below run the same application on an alternative Linux host.
+Krav-Bondanh is a Python file drive with private folders, shared workspaces and a recycle bin. In the project deployment, the **Mac is the client** and **Arch Linux is the host**. The ISP uses carrier-grade NAT (CGNAT), so forwarding a port on the home router alone cannot establish an inbound connection. Both devices join the same Tailscale network, so the Mac can reach the host without publishing the web application on the internet. The Ubuntu instructions below run the same application on an alternative Linux host.
 
 ~~~text
-Mac browser -> Tailscale on Mac == WireGuard-encrypted path == Tailscale on Arch
-                                                                   |
-                                                            Waitress :8000
-                                                                   |
-                                                          Flask, SQLite, storage
+Mac browser  ── HTTPS inside Tailscale's WireGuard tunnel ──>  Tailscale Serve on Arch (443)
+                                                                      |
+                                                          HTTP on 127.0.0.1:8000
+                                                                      |
+                                                            Waitress and Flask
+                                                                      |
+                                                      SQLite and AES-256-GCM files
 ~~~
 
-Tailscale attempts a direct connection across NAT and can relay encrypted packets when a direct path is unavailable. A relay still carries end-to-end encrypted traffic. The path can change during a session. Use the host’s Tailscale address or its MagicDNS name from the Mac. Opening localhost on the Mac connects to the Mac itself. The Flask login remains a separate step after the Mac reaches the server. [Tailscale connection types](https://tailscale.com/docs/reference/connection-types)
+The browser handles TLS automatically. Tailscale Serve ends the HTTPS connection on the Linux host and forwards the request to Flask on the same machine. No transfer key setup, browser extension or Node.js installation is required. The user still signs in with a drive account.
 
-## Existing Arch host
+## Update an existing Arch host
 
-Install Node.js and npm on the host. Run `npm ci` in `source/` after the first checkout and whenever `package-lock.json` changes. Restart the Python server after updating.
+Stop the old app and back up the database, storage and original encryption key together outside the checkout. Read [Updating an existing server checkout](#updating-an-existing-server-checkout) if you have an older checkout with tracked data. Preserve the service's existing data paths and key. **Skip key initialization when upgrading.**
 
-On Arch, `systemctl status tailscaled` checks the VPN service and `tailscale ip -4` prints the address to use on the Mac. Start the application with the existing Python environment, database and file key. The tailnet listener and Mac connection checks in steps 4 and 5 below also apply to Arch; substitute your environment’s Python executable.
+From the project root on Arch, use your existing Python environment. Replace `venv` with `.venv` if needed.
 
-## Run the server on Ubuntu
+~~~bash
+git pull --ff-only origin main
+cd source
+source venv/bin/activate
+python -m pip install -r requirements.txt
+python app.py
+~~~
 
-The commands below target **Ubuntu Server 24.04 LTS** with its system Python 3.12. Use an ordinary account with write access to the project for the application commands. Run the package installation and Tailscale administration steps with sudo.
+Keep the application running, or restart its service with the same settings. Follow [Enable HTTPS](#enable-https) on the Linux host. The old `http://<tailscale-ip>:8000` address no longer serves the drive.
 
-### 1. Prepare the host and join the tailnet
+## Install on a new Linux host
+
+These package commands target Ubuntu Server 24.04 LTS. Use a regular account for the application.
 
 ~~~bash
 sudo apt update
-sudo apt install python3 python3-venv curl ca-certificates nodejs npm
+sudo apt install python3 python3-venv curl ca-certificates
 ~~~
 
-Install the Tailscale Linux package using the official Ubuntu instructions for your release. Once installed, start the service, sign in to the same tailnet as the Mac, and record the host’s assigned IPv4 address. If the host is already enrolled, check its status first. [Tailscale Linux installation](https://tailscale.com/docs/install/linux)
+Install [Tailscale for Linux](https://tailscale.com/docs/install/linux), then join the same tailnet as the Mac.
 
 ~~~bash
 sudo systemctl enable --now tailscaled
 sudo tailscale up
 tailscale status
-tailscale ip -4
 ~~~
 
-Permit the intended Mac user or device to reach the server on TCP 8000 in the tailnet policy. If a host firewall filters requests, allow the intended traffic on the Tailscale interface. This host-only service needs no subnet router, exit node or router port-forward for TCP 8000.
-
-### 2. Install the application
-
-Copy the current application source to the host, including templates and static assets. From the project root on Ubuntu, create a fresh Linux virtual environment. A virtual environment copied from the Mac contains platform-specific executables.
+From the project root, create a virtual environment on Linux.
 
 ~~~bash
 cd source
-npm ci
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -m pip check
 ~~~
 
-Flask serves the routes and pages, Werkzeug provides password and filename helpers, Waitress runs the HTTP server, and cryptography provides AES-GCM. Python includes the SQLite driver and the SHA-256 implementation. PyNaCl decrypts uploads. Flask serves TweetNaCl.js from the npm installation and js-sha256 from `static/js/vendor/`. Browsers load both from the Python server.
-
-### 3. Initialize a fresh installation or restore existing data
-
-**Fresh installation.** Run these commands once from source/. The administrator command prompts for a password of at least 10 characters. Use the Admin page to create shared workspaces and assign workspace users.
+**For an empty drive only**, create the storage key and first administrator. Choose a password of at least 10 characters. Back up the key privately.
 
 ~~~bash
 .venv/bin/python app.py init-file-key
 .venv/bin/python app.py addadmin admin
 ~~~
 
-**Moving the Arch installation to Ubuntu.** Stop the old app before taking a consistent copy. Restore the matching storage directory, SQLite database and original file-encryption key into the configured locations. Preserve secret.key if you intend to preserve signed sessions. Skip fresh key initialization when restoring encrypted uploads. Protect the file key with mode 0600 and give the service account access. Verify a restored download against its original SHA-256 before retiring the old host.
+**When moving an existing drive**, stop the original app and restore the matching database, storage and original file key into the configured locations. Keep the key readable only by the service account (mode 0600). Verify a restored download against the original SHA-256 before retiring the old host.
 
-### 4. Start the private listener
-
-From source/, run the following in Bash. The check prevents startup with an empty host address if Tailscale is disconnected. Keep this terminal open while using the server.
+Start the application from `source/` and keep it running.
 
 ~~~bash
-APP_IP=$(tailscale ip -4) && test -n "$APP_IP" &&
-  HOST="$APP_IP" PORT=8000 .venv/bin/python app.py
+.venv/bin/python app.py
 ~~~
 
-Waitress prints its listening address. In another Ubuntu terminal, run `ss -lnt 'sport = :8000'` and confirm that the local address is the server’s Tailscale IP. This explicit HOST setting matters because the application defaults to loopback (127.0.0.1) when HOST is omitted.
+## Enable HTTPS
 
-### 5. Connect from the Mac
+On the tailnet, enable MagicDNS and [HTTPS certificates](https://tailscale.com/docs/how-to/set-up-https-certificates). Permit the intended users or devices to reach the Linux host on TCP 443. [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) keeps the drive private to allowed tailnet clients. Leave Funnel disabled.
 
-Connect Tailscale on the Mac. Replace the placeholder below with the address printed on the **Linux host**. A peer ping tests device connectivity. The HTTP request tests whether the app is listening and the port is permitted. Open the same URL in the browser and sign in with the Flask account.
+In a second terminal on the **Linux host**, check `tailscale serve status` first. If another service uses HTTPS port 443, resolve that conflict before assigning the drive to it. For an unused port 443, run these commands once.
 
 ~~~bash
-SERVER_TS_IP='REPLACE_WITH_SERVER_TAILSCALE_IP'
-tailscale ping "$SERVER_TS_IP"
-curl --max-time 8 -i "http://$SERVER_TS_IP:8000/"
+sudo tailscale serve --bg --https=443 http://127.0.0.1:8000
+tailscale serve status
 ~~~
 
-An unauthenticated request to the drive should redirect to login. To demonstrate the private path, repeat the request from an external network with Tailscale disconnected, then reconnect and retry. For a packet capture, use the Mac’s physical network interface during a known upload or download. Correlate the transfer with the peer or relay reported by Tailscale. A capture on the virtual tunnel interface can show the decrypted inner HTTP stream.
+Complete any setup prompt from Tailscale. Waitress binds only to `127.0.0.1` and ignores old `HOST` overrides. If you set `PORT`, use the same port in the Serve target. Keep the backend port private.
+
+On the **Mac**, connect to Tailscale and open the exact `https://…ts.net` URL printed by Serve. The browser should show the login page. Use the DNS name so the certificate matches. To check the redirect before signing in, substitute that URL below.
+
+~~~bash
+curl -I 'https://your-host.your-tailnet.ts.net/'
+~~~
+
+An unauthenticated request should redirect to `/login`. To demonstrate the private path, repeat the request with Tailscale disconnected and then reconnect. A packet capture on the virtual interface shows TLS traffic. Only the local hop from Serve to Waitress uses plain HTTP.
+
+## Local development
+
+For a browser on the same machine, run `python app.py --local` from `source/` with the virtual environment active. Open `http://127.0.0.1:8000`. This mode allows HTTP and disables the Secure cookie flag for local testing. Use the default mode for the Linux server.
 
 ## Project structure
 
@@ -96,9 +104,8 @@ Run the application from `source/`.
 |---|---|
 | `source/app.py` | Main Flask routes, authorization, file handling, encryption and administration commands. |
 | `source/requirements.txt` | Python packages installed on the host. |
-| `source/package.json`, `source/package-lock.json` | Browser encryption dependency installed with `npm ci`. |
 | `source/templates/`, `source/static/css/` | Login, personal drive, shared folders, admin and recycle-bin screens and styling. |
-| `source/static/js/app.js`, `encrypt-upload.js` in the same directory | Browser upload and progress display, plus a worker that hashes and encrypts each file in 1 MiB chunks. |
+| `source/static/js/app.js`, `source/static/js/upload-checksum.js` | Upload progress and a browser worker that computes SHA-256 in 1 MiB chunks. |
 | `source/storage/` | Personal directories keyed by user ID, shared workspaces, temporary encrypted upload staging and the recycle bin. |
 | `source/users.db` | Accounts, password hashes, upload history, integrity metadata and recycle-bin records. |
 | `source/file-encryption.key`, `source/secret.key` | Separate keys for encrypted file contents and Flask session signing. Keep them out of version control. |
@@ -119,31 +126,16 @@ Run the application from `source/`.
   also restore or permanently delete files removed from shared folders.
   Workspace users cannot delete files, and cannot view the shared-folder bin.
 - `secure_filename` on every path + traversal check on download/delete.
-- CSRF tokens on every state-changing request; HttpOnly/SameSite session cookie.
+- CSRF tokens on every state-changing request and HttpOnly, SameSite session cookies with Secure enabled by default.
 - Security headers: `nosniff`, `X-Frame-Options: DENY`, `no-referrer`, `no-store`.
 - 2 GB upload limit, unique filename handling (`report (1).pdf`).
 - Drag-and-drop upload with progress bar, live search, file-type icons.
 
 ## Security notes
 
-- **In transit:** Tailscale protects portal traffic between the Mac and the Linux host.
-- **Upload encryption:** The browser encrypts each file before sending it to a
-  personal or shared folder. The server receives the encrypted request, verifies
-  and decrypts each chunk in memory, and stages it under the separate AES-256-GCM
-  storage key. It reports success only after all SHA-256 checks pass and the
-  batch is saved. The server can read the file. The filename, size information
-  and SHA-256 remain visible inside the HTTP tunnel, as do download contents.
-  Use the trusted Tailscale path or HTTPS to protect the page and its public key.
-- **Upload API:** Read the session and folder public key from `data-upload-key`
-  on the drive page (hex). Reload after a server restart. The documented
-  single-process Waitress server generates a fresh transfer secret on startup.
-  Send a fresh NaCl box key pair's 32-byte public key followed by authenticated
-  ciphertext records in each multipart `files` field. Each record encrypts
-  1 MiB with Curve25519-XSalsa20-Poly1305, except for a required shorter last
-  record (empty for exact multiples). Its nonce is the first 16 bytes of the
-  UTF-8 filename's SHA-256 followed by the zero-based 8-byte big-endian record
-  index. Include one plaintext SHA-256 hex digest per file in matching order
-  as `sha256`. Plaintext, malformed records and checksum failures return HTTP 422.
+- **In transit.** HTTPS protects sign-in, file contents, filenames and checksums between the browser and Tailscale Serve. Tailscale also encrypts the device-to-device traffic with WireGuard. The server can read the files.
+- **Upload integrity.** A browser worker computes SHA-256 over the original bytes. Flask calculates SHA-256 again while writing a temporary AES-256-GCM encrypted copy. The drive saves the batch only after every checksum matches and the quota check passes. SHA-256 checks the bytes. TLS authenticates the server and protects the transfer.
+- **Upload API.** Send the authenticated session cookie and `X-CSRF` token with a multipart HTTPS POST. Include one `files` field per original file and a matching `sha256` field with 64 hexadecimal characters in the same order. Missing, malformed or mismatched checksums return HTTP 422.
 - **Stored-file integrity:** Personal and shared uploads get a SHA-256 checksum
   in SQLite. Downloads verify the full file before returning any bytes. A
   missing checksum or mismatch returns HTTP 409. Recycle-bin moves and
@@ -169,18 +161,17 @@ Run the application from `source/`.
   use an encrypted temporary volume if those files are in scope.
 - Keep `storage/`, `users.db` and `secret.key` outside the web root (they are
   already ignored by git).
-- Optional extras: nginx with a self-signed TLS cert, fail2ban on login.
 
 ### Updating an existing server checkout
 
-The deployment commit removes previously tracked runtime files. **Before the first pull of this update, stop the app and back up the current SQLite database, storage directory and encryption key outside the checkout.** Keep the backup private. After pulling, point `DB_PATH`, `STORAGE_DIR`, `FILE_KEY_PATH` and `SESSION_KEY_PATH` at private paths outside Git. Use a fresh session key. Preserve the original file key with the matching data until you can migrate those files safely. Verify a known download with its original SHA-256 before retiring the backup.
+An earlier deployment commit removed previously tracked runtime files. **Before the first pull of this update, stop the app and back up the current SQLite database, storage directory and encryption key outside the checkout.** Keep the backup private. After pulling, point `DB_PATH`, `STORAGE_DIR`, `FILE_KEY_PATH` and `SESSION_KEY_PATH` at private paths outside Git. Use a fresh session key. Preserve the original file key with the matching data until you can migrate those files safely. Verify a known download with its original SHA-256 before retiring the backup.
 
 ## Deployment security
 
 - Keep the database, uploads and both keys off Git. A previous commit tracked these files. Treat its keys and password hashes as exposed wherever the commit was shared. Rotate the Flask session key, reset affected account passwords, and migrate encrypted files to a new file key using a verified backup. Replacing the old file key in place would make files encrypted with it unreadable. Coordinate history cleanup with everyone who cloned the repository. [GitHub guide to removing sensitive data](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository)
 - Set `SESSION_KEY_PATH` to keep the session key outside the checkout or inject a random `SESSION_SECRET_KEY` through the host’s secret manager. Use a private key file (mode 0600) and keep the containing directory private. Restart after rotation so the running process loads the new key. Existing browser sessions will require a fresh sign-in.
-- To serve browser HTTPS, run Waitress on loopback behind a trusted HTTPS proxy such as Tailscale Serve and set `SESSION_COOKIE_SECURE=1` for that process. Use the HTTPS URL for sign-in. For the documented direct HTTP setup, constrain access to the tailnet and keep the HTTPS cookie switch disabled. [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
-- Stored files are delivered as attachments and may include any file type. Content scanning is a separate deployment control. Configure `MAX_UPLOAD_BYTES` to bound the incoming request, including multipart overhead. Waitress and Flask may spool incoming requests to disk before the app verifies them. Put temporary files on a private, capacity-limited volume if needed.
+- In server mode, Waitress trusts one proxy on `127.0.0.1` for the HTTPS scheme and client IP. Keep this host trusted. Flask rejects direct HTTP, sets Secure session cookies and sends HSTS over HTTPS.
+- Stored files are delivered as attachments and may include any file type. Content scanning is a separate deployment control. Configure `MAX_UPLOAD_BYTES` to bound the incoming request, including multipart overhead. Waitress and Flask may temporarily write plaintext request bodies to disk before storage encryption. Put temporary files on a private, capacity-limited volume if needed.
 
 ## Access and resource limits
 
@@ -200,8 +191,8 @@ To verify the actual tunnel and browser flow, upload a disposable file from the 
 
 | Symptom | What to check |
 |---|---|
-| Peer ping succeeds but the browser times out | Verify Waitress is running on the server’s Tailscale IP. Check tailnet port policy and the host firewall. |
-| Login loads but uploads fail | Reload the page to refresh the upload key. Check the browser error message, available disk space, service-account write permissions and encryption key availability. |
+| Peer ping succeeds but the browser times out | Check the HTTPS URL from `tailscale serve status`, access to port 443 and the Waitress listener on `127.0.0.1:8000`. |
+| Login loads but uploads fail | Reload the page after upgrading. Check the browser error message, available disk space, write permissions and storage key. |
 | Files appear missing after a move | Run `app.py where` with the same environment as the server. Check `STORAGE_DIR` and `DB_PATH`; use absolute paths for overrides. |
 | Download reports HTTP 409 or 503 | A 409 indicates missing or failed integrity verification. A missing or incorrect file key can cause 503. Restore the matching data and original key from a trusted backup. |
-| Local development on the Mac | Use a Mac-created virtual environment and `HOST=127.0.0.1 PORT=8000 python app.py` for a loopback-only run. Use the Linux host’s tailnet address to test remote access. |
+| Direct HTTP returns 403 | Open the HTTPS URL printed by `tailscale serve status`. For same-machine development only, use `python app.py --local`. |

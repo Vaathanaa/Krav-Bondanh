@@ -1,7 +1,0 @@
-{
-  "name": "krav-bondanh",
-  "private": true,
-  "dependencies": {
-    "tweetnacl": "1.0.3"
-  }
-}

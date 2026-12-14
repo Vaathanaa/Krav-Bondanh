@@ -2,13 +2,13 @@
 
 Run:
     pip install -r requirements.txt
-    npm ci                              # install the browser encryption library
     python app.py adduser alice          # create a user (asks for password)
     python app.py addadmin admin         # promote/create the admin account
-    python app.py                        # start the server on port 8000
+    python app.py                        # HTTPS through Tailscale Serve
+    python app.py --local                # HTTP on this machine for development
 
-Remote access uses the Tailscale address of the Linux host. Restrict the port
-with a firewall (see README) so the web app is not reachable from the internet.
+Waitress listens on 127.0.0.1. Tailscale Serve terminates HTTPS on the host
+and forwards requests to this loopback listener. See README.md for setup.
 
 Project layout:
     app.py              server logic (this file)
@@ -19,7 +19,6 @@ Project layout:
 import errno
 import getpass
 import hashlib
-import hmac
 import os
 import re
 import secrets
@@ -37,11 +36,8 @@ from typing import Dict, Optional
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from nacl.exceptions import CryptoError
-from nacl.public import Box, PrivateKey, PublicKey
 from flask import (Flask, abort, flash, g, jsonify, redirect,
-                   render_template, request, send_file, send_from_directory,
-                   session, url_for)
+                   render_template, request, send_file, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.wsgi import ClosingIterator
 from werkzeug.utils import secure_filename
@@ -60,8 +56,6 @@ MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 2 * 1024 ** 3))
 if DRIVE_QUOTA <= 0 or MAX_UPLOAD_BYTES <= 0:
     raise ValueError("Upload and storage limits must be positive.")
 download_slots = BoundedSemaphore(2)
-UPLOAD_CHUNK_SIZE = 1024 * 1024
-UPLOAD_SECRET = secrets.token_bytes(32)
 os.umask(0o077)
 
 
@@ -117,7 +111,8 @@ app.config.update(
     MAX_CONTENT_LENGTH=MAX_UPLOAD_BYTES,
     MAX_FORM_PARTS=200,
     SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE") == "1",
+    SESSION_COOKIE_SECURE=True,
+    PREFERRED_URL_SCHEME="https",
     SESSION_COOKIE_SAMESITE="Lax",
 )
 DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_urlsafe(32))
@@ -214,10 +209,11 @@ def init_db():
     _initialized_db_path = DB_PATH.resolve()
 
 
-@app.get("/static/js/vendor/nacl-fast.js")
-def tweetnacl_script():
-    """Serve only the browser library used by the upload worker."""
-    return send_from_directory(BASE / "node_modules" / "tweetnacl", "nacl-fast.js")
+@app.before_request
+def require_https():
+    # Waitress sets the scheme from the trusted loopback proxy, never raw request headers.
+    if not request.is_secure and not app.config.get("LOCAL_HTTP"):
+        abort(403, "Open the HTTPS address shown by tailscale serve status.")
 
 
 @app.before_request
@@ -386,35 +382,7 @@ def file_key(*, register=False):
     return key
 
 
-def upload_private_key(folder_name=None):
-    """Scope the transfer key to this server run, signed-in session and destination."""
-    context = f"{session['uid']}\0{csrf_token()}\0{folder_name or ''}".encode()
-    return PrivateKey(hmac.digest(UPLOAD_SECRET, context, "sha256"))
-
-
-def decrypt_upload(upload, private_key):
-    """Authenticate each NaCl box before passing plaintext to the storage encryptor."""
-    source = upload.stream
-    sender = source.read(PublicKey.SIZE)
-    if len(sender) != PublicKey.SIZE:
-        raise CryptoError("Missing upload key")
-    box = Box(private_key, PublicKey(sender))
-    prefix = hashlib.sha256(upload.filename.encode()).digest()[:16]
-    index = 0
-    # A short final record is required even for empty files and exact multiples.
-    # Dropping a whole record or reordering records must fail authentication.
-    while True:
-        record = source.read(UPLOAD_CHUNK_SIZE + 16)
-        if len(record) < 16:
-            raise CryptoError("Incomplete upload")
-        chunk = box.decrypt(record, prefix + index.to_bytes(8, "big"))
-        yield chunk
-        if len(chunk) < UPLOAD_CHUNK_SIZE:
-            return
-        index += 1
-
-
-def encrypt_upload(chunks, destination, key, max_bytes):
+def encrypt_upload(source, destination, key, max_bytes):
     """Hash the incoming plaintext and write AES-256-GCM ciphertext to staging. Return the
     plaintext SHA-256 and the fresh nonce plus authentication tag.
     """
@@ -422,7 +390,7 @@ def encrypt_upload(chunks, destination, key, max_bytes):
     nonce = secrets.token_bytes(12)
     encryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
     digest = hashlib.sha256()
-    for chunk in chunks:
+    while chunk := source.read(1024 * 1024):
         max_bytes -= len(chunk)
         if max_bytes < 0:
             abort(413, "Drive storage quota exceeded.")
@@ -525,7 +493,6 @@ def save_uploads(folder, scope, folder_name=None):
         return jsonify(error="Each file requires a SHA-256 checksum."), 422
 
     key = file_key(register=True)
-    transfer_key = upload_private_key(folder_name)
     saved = []
     staging = STORAGE / ".incoming"
     staging.mkdir(mode=0o700, exist_ok=True)
@@ -542,14 +509,10 @@ def save_uploads(folder, scope, folder_name=None):
                 return jsonify(error="Invalid filename."), 422
             # Use the batch index so files with identical names get separate temporary copies.
             staged = Path(batch) / str(index)
-            try:
-                with staged.open("wb") as output:
-                    chunks = decrypt_upload(upload, transfer_key)
-                    digest, params = encrypt_upload(chunks, output, key, remaining)
-                    remaining -= output.tell()
-            except CryptoError:
-                return jsonify(error="Encrypted upload failed verification. Reload and retry."), 422
-            # Compare against the digest Chrome sent. Reject the entire selection before publishing any file.
+            with staged.open("wb") as output:
+                digest, params = encrypt_upload(upload.stream, output, key, remaining)
+                remaining -= output.tell()
+            # Publish only after all the original file hashes match.
             if not secrets.compare_digest(digest, expected.lower()):
                 return jsonify(error="Upload checksum mismatch.", filename=name), 422
             verified.append((name, staged, digest, params))
@@ -899,6 +862,8 @@ def security_headers(resp):
     """Add browser instructions to prevent framing and MIME sniffing, suppress referrers
     and disable caching.
     """
+    if request.is_secure:
+        resp.headers["Strict-Transport-Security"] = "max-age=31536000"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "no-referrer"
@@ -987,7 +952,6 @@ def index():
         "index.html", files=files, used=human_size(used), username=session["username"],
         is_admin=session.get("role") == "admin",
         shared_folders=shared_folder_names() if session.get("role") == "admin" else [],
-        upload_key=bytes(upload_private_key().public_key).hex(),
         upload_limit=app.config["MAX_CONTENT_LENGTH"],
     )
 
@@ -1132,7 +1096,6 @@ def shared_drive(folder_path):
         breadcrumbs=folder_breadcrumbs(folder_path, workspace_root),
         username=session["username"], is_admin=session.get("role") == "admin",
         can_upload=session.get("role") in {"admin", "workspace"},
-        upload_key=bytes(upload_private_key(folder_path).public_key).hex(),
         upload_limit=app.config["MAX_CONTENT_LENGTH"],
     )
 
@@ -1380,9 +1343,22 @@ if __name__ == "__main__":
                 print("Admin user created.")
     else:
         from waitress import serve
-        host = os.environ.get("HOST", "127.0.0.1")
+
         port = int(os.environ.get("PORT", "8000"))
+        proxy_options = {}
+        if sys.argv[1:] == ["--local"]:
+            app.config.update(LOCAL_HTTP=True, SESSION_COOKIE_SECURE=False,
+                              PREFERRED_URL_SCHEME="http", TRUSTED_HOSTS=["localhost", "127.0.0.1"])
+            print(f"Local development: http://127.0.0.1:{port}")
+        else:
+            # Trust exactly one proxy hop for TLS detection and per-client login limits.
+            proxy_options = {
+                "trusted_proxy": "127.0.0.1",
+                "trusted_proxy_headers": {"x-forwarded-proto", "x-forwarded-for"},
+            }
+            print(f"Tailscale Serve target: http://127.0.0.1:{port}")
+            print("Open the HTTPS URL from tailscale serve status.")
         print(f"Krav-Bondanh -> storage: {STORAGE}")
         print(f"                 database: {DB_PATH}")
-        print(f"                 listening on http://{host}:{port}")
-        serve(app, host=host, port=port, max_request_body_size=MAX_UPLOAD_BYTES)
+        serve(app, host="127.0.0.1", port=port, max_request_body_size=MAX_UPLOAD_BYTES,
+              **proxy_options)

@@ -39,7 +39,7 @@
     </div>
   </aside>
 
-  <main id="main" data-csrf="{{ csrf_token() }}" data-upload-key="{{ upload_key }}"
+  <main id="main" data-csrf="{{ csrf_token() }}"
         data-upload-limit="{{ upload_limit }}" data-upload-url="{{ url_for('upload') }}">
     <div class="drop" id="drop">Drop files to upload</div>
     <div class="drive-heading">
@@ -134,5 +134,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="{{ url_for('static', filename='js/app.js', v='encrypted-1') }}"></script>
+<script src="{{ url_for('static', filename='js/app.js', v='https-1') }}"></script>
 {% endblock %}
