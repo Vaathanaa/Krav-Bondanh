@@ -14,6 +14,8 @@ Tailscale attempts a direct connection across NAT and can relay encrypted packet
 
 ## Existing Arch host
 
+Install Node.js and npm on the host. Run `npm ci` in `source/` after the first checkout and whenever `package-lock.json` changes. Restart the Python server after updating.
+
 On Arch, `systemctl status tailscaled` checks the VPN service and `tailscale ip -4` prints the address to use on the Mac. Start the application with the existing Python environment, database and file key. The tailnet listener and Mac connection checks in steps 4 and 5 below also apply to Arch; substitute your environment’s Python executable.
 
 ## Run the server on Ubuntu
@@ -24,7 +26,7 @@ The commands below target **Ubuntu Server 24.04 LTS** with its system Python 3.1
 
 ~~~bash
 sudo apt update
-sudo apt install python3 python3-venv curl ca-certificates
+sudo apt install python3 python3-venv curl ca-certificates nodejs npm
 ~~~
 
 Install the Tailscale Linux package using the official Ubuntu instructions for your release. Once installed, start the service, sign in to the same tailnet as the Mac, and record the host’s assigned IPv4 address. If the host is already enrolled, check its status first. [Tailscale Linux installation](https://tailscale.com/docs/install/linux)
@@ -44,12 +46,13 @@ Copy the current application source to the host, including templates and static 
 
 ~~~bash
 cd source
+npm ci
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -m pip check
 ~~~
 
-Flask serves the routes and pages, Werkzeug provides password and filename helpers, Waitress runs the HTTP server, and cryptography provides AES-GCM. Python includes the SQLite driver and the SHA-256 implementation. PyNaCl decrypts uploads. The browser uses the bundled TweetNaCl.js 1.0.3 and js-sha256 libraries under static/js/vendor/.
+Flask serves the routes and pages, Werkzeug provides password and filename helpers, Waitress runs the HTTP server, and cryptography provides AES-GCM. Python includes the SQLite driver and the SHA-256 implementation. PyNaCl decrypts uploads. Flask serves TweetNaCl.js from the npm installation and js-sha256 from `static/js/vendor/`. Browsers load both from the Python server.
 
 ### 3. Initialize a fresh installation or restore existing data
 
@@ -93,6 +96,7 @@ Run the application from `source/`.
 |---|---|
 | `source/app.py` | Main Flask routes, authorization, file handling, encryption and administration commands. |
 | `source/requirements.txt` | Python packages installed on the host. |
+| `source/package.json`, `source/package-lock.json` | Browser encryption dependency installed with `npm ci`. |
 | `source/templates/`, `source/static/css/` | Login, personal drive, shared folders, admin and recycle-bin screens and styling. |
 | `source/static/js/app.js`, `encrypt-upload.js` in the same directory | Browser upload and progress display, plus a worker that hashes and encrypts each file in 1 MiB chunks. |
 | `source/storage/` | Personal directories keyed by user ID, shared workspaces, temporary encrypted upload staging and the recycle bin. |

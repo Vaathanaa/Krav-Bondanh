@@ -2,6 +2,7 @@
 
 Run:
     pip install -r requirements.txt
+    npm ci                              # install the browser encryption library
     python app.py adduser alice          # create a user (asks for password)
     python app.py addadmin admin         # promote/create the admin account
     python app.py                        # start the server on port 8000
@@ -39,8 +40,8 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from nacl.exceptions import CryptoError
 from nacl.public import Box, PrivateKey, PublicKey
 from flask import (Flask, abort, flash, g, jsonify, redirect,
-                   render_template, request, send_file, session,
-                   url_for)
+                   render_template, request, send_file, send_from_directory,
+                   session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.wsgi import ClosingIterator
 from werkzeug.utils import secure_filename
@@ -211,6 +212,12 @@ def init_db():
                 "ON recycle_bin (storage_scope, user_id, id)"
             )
     _initialized_db_path = DB_PATH.resolve()
+
+
+@app.get("/static/js/vendor/nacl-fast.js")
+def tweetnacl_script():
+    """Serve only the browser library used by the upload worker."""
+    return send_from_directory(BASE / "node_modules" / "tweetnacl", "nacl-fast.js")
 
 
 @app.before_request
