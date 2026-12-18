@@ -296,13 +296,6 @@ aside {
 
 .folder-empty { font-size: 12px; }
 
-.trash-hint {
-  margin: 12px 8px;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
 .quota {
   margin-top: 22px;
   background: #fff;
@@ -434,7 +427,6 @@ main h2 .count { font-size: 12px; color: var(--muted); font-weight: 400; }
 
 .folder-popover button:hover { background: var(--blue-dark); }
 
-.folder-actions > .new {
   height: 40px;
   padding: 0 16px;
   margin-bottom: 16px;
@@ -568,27 +560,6 @@ main h2 .count { font-size: 12px; color: var(--muted); font-weight: 400; }
   gap: 12px;
 }
 
-.breadcrumbs {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
-  color: var(--muted);
-  font-size: 13px;
-}
-
-.breadcrumbs a { color: var(--blue-dark); }
-.breadcrumb-separator { color: #9aa0a6; }
-.breadcrumbs [aria-current="page"] { color: var(--text); font-weight: 500; }
-
-.folder-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-
 .page-heading .new { margin-bottom: 16px; }
 
 /* ---------- 4. File table ---------- */
@@ -659,15 +630,6 @@ tr.row:hover .act button { color: #3c4043; }
 
 .act a:hover,
 .act button:hover { background: #e6ebf5; color: var(--blue-dark); }
-
-.trash-actions { gap: 6px; }
-.trash-actions .text-action {
-  width: auto;
-  padding: 0 10px;
-  color: var(--blue-dark);
-  font-size: 12px;
-  white-space: nowrap;
-}
 
 .empty {
   display: grid;
@@ -770,7 +732,6 @@ td:first-child { overflow-wrap: anywhere; }
     white-space: nowrap;
   }
   .nav-label, .quota, .folder-empty { display: none; }
-  .trash-hint { display: none; }
   .folder-link {
     flex: none;
     padding: 8px 12px;
@@ -802,12 +763,9 @@ td:first-child { overflow-wrap: anywhere; }
   .drive-heading { align-items: flex-start; }
   .drive-heading h2 { margin-bottom: 4px; }
   .page-heading { align-items: flex-start; }
-  .folder-actions { width: 100%; }
-  .folder-actions .folder-menu { margin-bottom: 4px; }
   .page-heading .new { margin-bottom: 4px; }
   .admin-panel { padding: 16px; }
   .workspace-grant-form { flex-basis: 100%; }
-  .trash-actions { flex-wrap: wrap; }
   th, td { padding-inline: 6px; }
 }
 

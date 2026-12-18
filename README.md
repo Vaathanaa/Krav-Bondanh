@@ -1,6 +1,6 @@
 # Krav-Bondanh — private file sharing over Tailscale
 
-Krav-Bondanh is a Python file drive with private folders, shared workspaces and a recycle bin. In the project deployment, the **Mac is the client** and **Arch Linux is the host**. The ISP uses carrier-grade NAT (CGNAT), so forwarding a port on the home router alone cannot establish an inbound connection. Both devices join the same Tailscale network, so the Mac can reach the host without publishing the web application on the internet. The Ubuntu instructions below run the same application on an alternative Linux host.
+Krav-Bondanh is a Python file drive with private folders and shared workspaces. In the project deployment, the **Mac is the client** and **Arch Linux is the host**. The ISP uses carrier-grade NAT (CGNAT), so forwarding a port on the home router alone cannot establish an inbound connection. Both devices join the same Tailscale network, so the Mac can reach the host without publishing the web application on the internet. The Ubuntu instructions below run the same application on an alternative Linux host.
 
 ~~~text
 Mac browser  ── HTTPS inside Tailscale's WireGuard tunnel ──>  Tailscale Serve on Arch (443)
@@ -126,10 +126,10 @@ Run the application from `source/`.
 |---|---|
 | `source/app.py` | Main Flask routes, authorization, file handling, encryption and administration commands. |
 | `source/requirements.txt` | Python packages installed on the host. |
-| `source/templates/`, `source/static/css/` | Login, personal drive, shared folders, admin and recycle-bin screens and styling. |
+| `source/templates/`, `source/static/css/` | Login, personal drive, shared folders and admin screens and styling. |
 | `source/static/js/app.js`, `source/static/js/upload-checksum.js` | Upload progress and a browser worker that computes SHA-256 in 1 MiB chunks. |
-| `source/storage/` | Personal directories keyed by user ID, shared workspaces, temporary encrypted upload staging and the recycle bin. |
-| `source/users.db` | Accounts, password hashes, upload history, integrity metadata and recycle-bin records. |
+| `source/storage/` | Personal directories keyed by user ID, shared workspaces and temporary encrypted upload staging. |
+| `source/users.db` | Accounts, password hashes, upload history and integrity metadata. |
 | `source/file-encryption.key`, `source/secret.key` | Separate keys for encrypted file contents and Flask session signing. Keep them out of version control. |
 
 ## What the app includes
@@ -137,16 +137,11 @@ Run the application from `source/`.
 - Login with hashed passwords (Werkzeug), one private folder per user.
 - Admins can create user accounts, assign each workspace user to one shared
   root folder, and change an existing user's workspace assignment.
-- Admins can create nested folders inside shared workspaces. Workspace users
-  can list, upload, and download in their assigned folder and its subfolders;
-  they cannot delete files or access other workspaces.
+- Each shared workspace holds files at one level. Workspace users can list, upload and download files in their assigned workspace.
 - Standard users can access their personal drive. Shared folders require an administrator or assigned workspace account. Workspace users are restricted to their assigned workspace.
 - Uploads are recorded with the uploader, destination, filename, and timestamp.
   File lists show the uploader, and the Admin page shows the latest 100 uploads.
-- Deleted files move to the Recycle bin instead of being removed immediately.
-  Users can restore or permanently delete their own private files; admins can
-  also restore or permanently delete files removed from shared folders.
-  Workspace users cannot delete files, and cannot view the shared-folder bin.
+- Deleting a file is permanent and releases its quota immediately. Personal users can delete their own files. Only admins can delete shared files.
 - `secure_filename` on every path + traversal check on download/delete.
 - CSRF tokens on every state-changing request and HttpOnly, SameSite session cookies with Secure enabled by default.
 - Security headers: `nosniff`, `X-Frame-Options: DENY`, `no-referrer`, `no-store`.
@@ -160,18 +155,17 @@ Run the application from `source/`.
 - **Upload API.** Send the authenticated session cookie and `X-CSRF` token with a multipart HTTPS POST. Include one `files` field per original file and a matching `sha256` field with 64 hexadecimal characters in the same order. Missing, malformed or mismatched checksums return HTTP 422.
 - **Stored-file integrity:** Personal and shared uploads get a SHA-256 checksum
   in SQLite. Downloads verify the full file before returning any bytes. A
-  missing checksum or mismatch returns HTTP 409. Recycle-bin moves and
-  restores preserve the checksum, including when a restored file is renamed.
+  missing checksum or mismatch returns HTTP 409.
   Verification uses temporary disk space up to the file size per download.
 - **Existing files:** Before enabling downloads after upgrading, confirm the
   stored files against a trusted copy, then run `python app.py baseline-integrity`
-  from `source/` with the service stopped. This also covers the recycle bin.
+  from `source/` with the service stopped.
   Running it again only adds missing checksums. The initial baseline records
   the bytes present at that time.
 - **Encryption at rest:** New personal and shared uploads use AES-256-GCM
   with a fresh nonce per file. The database holds the nonce, authentication
   tag, and plaintext checksum. Downloads authenticate and verify the whole
-  file before serving it. Moving or restoring a file preserves its ciphertext.
+  file before serving it.
   Existing files retain their original format. Names and sizes remain visible.
 - **Key setup and recovery:** Run `python app.py init-file-key` once in
   `source/`. The default key is `source/file-encryption.key` (mode 0600);
@@ -186,6 +180,8 @@ Run the application from `source/`.
 
 ### Updating an existing server checkout
 
+**Before upgrading from a version with nested folders or a recycle bin**, restore any deleted files you want to keep and use the old app to download files from subfolders. Upload them to their top-level workspace and verify the downloads. The new interface only shows top-level files. Existing subdirectories, old bin files and their database records stay on disk. Keep the matching database, storage and file key together for recovery.
+
 An earlier deployment commit removed previously tracked runtime files. **Before the first pull of this update, stop the app and back up the current SQLite database, storage directory and encryption key outside the checkout.** Keep the backup private. If you move the saved data outside Git, restore the matching files there and set `DB_PATH`, `STORAGE_DIR`, `FILE_KEY_PATH` and `SESSION_KEY_PATH` before starting the server. Use a fresh session key. Preserve the original file key with the matching data until you can migrate those files safely. Verify a known download with its original SHA-256 before retiring the backup.
 
 ## Deployment security
@@ -197,7 +193,7 @@ An earlier deployment commit removed previously tracked runtime files. **Before 
 
 ## Access and resource limits
 
-Each personal drive and shared workspace has a 10 GiB quota including its recycle bin. Set `DRIVE_QUOTA_BYTES` to override it. Downloads allow two simultaneous verified streams per server process. Login accepts up to 10 submissions per account and 30 per client address in a five-minute window. Existing roles are preserved on startup; use the local `addadmin` command to grant administrative access.
+Each personal drive and shared workspace has a 10 GiB quota for files directly in that drive. Set `DRIVE_QUOTA_BYTES` to override it. Downloads allow two simultaneous verified streams per server process. Login accepts up to 10 submissions per account and 30 per client address in a five-minute window. Existing roles are preserved on startup; use the local `addadmin` command to grant administrative access.
 
 ## Verify the application
 
@@ -209,7 +205,7 @@ To inspect the configured paths, run this from `source/` with the Ubuntu virtual
 
 Local Chrome checks used a test HTTPS proxy. They verified uploads and downloads in personal and shared folders. A one-byte change to the encrypted sample caused HTTP 409. Restoring the original encrypted copy made the download succeed again.
 
-To verify the actual tunnel and browser flow, upload a disposable file from the Mac, download a fresh copy and run `shasum -a 256` on both. The two plaintext digests should match. Repeat the download after a recycle-bin restore. A stored ciphertext file has different bytes on disk.
+To verify the actual tunnel and browser flow, upload a disposable file from the Mac, download a fresh copy and run `shasum -a 256` on both. The two plaintext digests should match. A stored ciphertext file has different bytes on disk.
 
 ## Troubleshooting
 

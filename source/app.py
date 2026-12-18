@@ -45,7 +45,6 @@ from werkzeug.utils import secure_filename
 BASE = Path(__file__).resolve().parent
 STORAGE = Path(os.environ.get("STORAGE_DIR", BASE / "storage"))
 SHARED_STORAGE = STORAGE / "shared"
-TRASH_STORAGE = STORAGE / ".trash"
 DB_PATH = Path(os.environ.get("DB_PATH", BASE / "users.db"))
 FILE_KEY_PATH = Path(os.environ.get("FILE_KEY_PATH", BASE / "file-encryption.key"))
 KEY_PATH = Path(os.environ.get("SESSION_KEY_PATH", BASE / "secret.key"))
@@ -138,7 +137,7 @@ def close_db(_):
 
 
 def init_db():
-    """Create the account, upload, integrity, login-limit and recycle-bin tables. Upgrade
+    """Create the account, upload, integrity and login-limit tables. Upgrade
     older schemas while preserving existing records and account roles.
     """
     global _initialized_db_path
@@ -192,20 +191,6 @@ def init_db():
                 "CREATE INDEX IF NOT EXISTS upload_log_personal "
                 "ON upload_log (storage_scope, user_id, folder_name, filename, id)"
             )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS recycle_bin ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                "user_id INTEGER NOT NULL,"
-                "username TEXT NOT NULL,"
-                "storage_scope TEXT NOT NULL,"
-                "folder_name TEXT,"
-                "filename TEXT NOT NULL,"
-                "deleted_at TEXT NOT NULL)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS recycle_bin_owner "
-                "ON recycle_bin (storage_scope, user_id, id)"
-            )
     _initialized_db_path = DB_PATH.resolve()
 
 
@@ -240,23 +225,11 @@ def user_dir() -> Path:
 
 
 def shared_folder(folder_path: str) -> Path:
-    """Resolve a shared-folder path one component at a time. Reject unsafe names, symbolic
-    links and missing directories with HTTP 404.
-    """
-    parts = folder_path.split("/")
-    if not folder_path or any(
-        not part or part in {".", ".."} or secure_filename(part) != part
-        for part in parts
-    ):
+    """Resolve a single top-level workspace."""
+    if not folder_path or secure_filename(folder_path) != folder_path:
         abort(404)
-    folder = SHARED_STORAGE
-    if folder.is_symlink():
-        abort(404)
-    for part in parts:
-        folder = folder / part
-        if folder.is_symlink():
-            abort(404)
-    if not folder.is_dir():
+    folder = SHARED_STORAGE / folder_path
+    if SHARED_STORAGE.is_symlink() or folder.is_symlink() or not folder.is_dir():
         abort(404)
     return folder
 
@@ -269,59 +242,22 @@ def shared_folder_names() -> list[str]:
     )
 
 
-def subfolder_names(folder_path: str) -> list[str]:
-    """Return the immediate child directories of a validated workspace folder for display
-    in the browser.
-    """
-    folder = shared_folder(folder_path)
-    return sorted(
-        p.name for p in folder.iterdir()
-        if p.is_dir() and not p.is_symlink()
-    )
-
-
-def workspace_can_access(folder_path: str) -> bool:
-    """Check whether the requested path is the assigned workspace or one of its
-    descendants.
-    """
-    root = assigned_workspace_folder()
-    return folder_path == root or folder_path.startswith(root + "/")
-
-
-def folder_breadcrumbs(folder_path: str, workspace_root: Optional[str] = None):
-    """Build the clickable folder trail. For workspace accounts, start the trail at their
-    assigned root.
-    """
-    parts = folder_path.split("/")
-    if workspace_root:
-        root_parts = workspace_root.split("/")
-        current = workspace_root
-        breadcrumbs = [{"label": root_parts[-1], "folder_path": current}]
-        for part in parts[len(root_parts):]:
-            current = f"{current}/{part}"
-            breadcrumbs.append({"label": part, "folder_path": current})
-        return breadcrumbs
-
-    breadcrumbs = [{"label": "Shared folders", "folder_path": None}]
-    current = ""
-    for part in parts:
-        current = f"{current}/{part}".strip("/")
-        breadcrumbs.append({"label": part, "folder_path": current})
-    return breadcrumbs
-
-
 def assigned_workspace_folder() -> str:
-    """Read the current user's workspace assignment from SQLite and verify the directory
-    exists before returning its name.
-    """
-    row = db().execute(
-        "SELECT role, workspace_folder FROM users WHERE id = ?",
-        (session["uid"],),
-    ).fetchone()
-    if not row or row["role"] != "workspace" or not row["workspace_folder"]:
+    """login_required refreshes the assignment from SQLite on every request."""
+    name = session.get("workspace_folder")
+    if not name:
         abort(403)
-    shared_folder(row["workspace_folder"])
-    return row["workspace_folder"]
+    shared_folder(name)
+    return name
+
+
+def authorized_workspace(name: str) -> Path:
+    if session["role"] == "workspace":
+        if session["workspace_folder"] != name:
+            abort(403)
+    elif session["role"] != "admin":
+        abort(403)
+    return shared_folder(name)
 
 
 def storage_key(path: Path) -> str:
@@ -423,61 +359,38 @@ def decrypt_snapshot(source, destination, params, key):
 
 
 def baseline_existing_files():
-    """Record missing checksums for trusted legacy files, including recycled files. The
-    initial digest describes the bytes present when the administrator runs this
-    command.
-    """
+    """Record missing checksums for trusted files in active drives."""
     count = 0
     with closing(sqlite3.connect(DB_PATH)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         roots = [STORAGE / str(uid) for uid, in conn.execute("SELECT id FROM users")]
-        for root in [*roots, SHARED_STORAGE, TRASH_STORAGE]:
+        roots.extend(SHARED_STORAGE / name for name in shared_folder_names())
+        for root in roots:
             if root.is_symlink() or not root.is_dir():
                 continue
-            for folder, dirs, names in os.walk(root):
-                for name in names:
-                    path = Path(folder) / name
-                    key = storage_key(path)
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    if conn.execute("SELECT 1 FROM file_integrity WHERE path=?", (key,)).fetchone():
-                        continue
-                    with path.open("rb") as source:
-                        digest = hash_stream(source)
-                    conn.execute("INSERT INTO file_integrity(path, sha256) VALUES (?, ?)", (key, digest))
-                    count += 1
+            for path in root.iterdir():
+                if path.is_symlink() or not path.is_file():
+                    continue
+                key = storage_key(path)
+                if conn.execute("SELECT 1 FROM file_integrity WHERE path=?", (key,)).fetchone():
+                    continue
+                with path.open("rb") as source:
+                    digest = hash_stream(source)
+                conn.execute("INSERT INTO file_integrity(path, sha256) VALUES (?, ?)", (key, digest))
+                count += 1
     return count
 
 
-def drive_usage(scope, folder_name):
-    """Count live and recycled bytes for a personal drive or a whole shared workspace.
-    Moving a file to the recycle bin therefore keeps it in the quota.
-    """
-    if TRASH_STORAGE.is_symlink():
-        abort(503, "Recycle bin storage is unavailable.")
-    if scope == "personal":
-        root = user_dir()
-        rows = db().execute("SELECT id FROM recycle_bin WHERE storage_scope=? AND user_id=?",
-                            (scope, session["uid"]))
-    else:
-        workspace = folder_name.split("/")[0]
-        root = shared_folder(workspace)
-        rows = db().execute("SELECT id FROM recycle_bin WHERE storage_scope=? AND "
-                            "(folder_name=? OR instr(folder_name, ?) = 1)",
-                            (scope, workspace, workspace + "/"))
-    paths = (Path(folder) / name for folder, _, names in os.walk(root) for name in names)
+def drive_usage(folder):
+    """Count regular files directly in this drive."""
     used = 0
-    for path in paths:
+    for path in folder.iterdir():
         try:
             metadata = path.lstat()
         except FileNotFoundError:
             continue
         if stat.S_ISREG(metadata.st_mode):
             used += metadata.st_size
-    for row in rows:
-        trashed = TRASH_STORAGE / str(row["id"])
-        if trashed.is_file() and not trashed.is_symlink():
-            used += trashed.stat().st_size
     return used
 
 
@@ -498,7 +411,7 @@ def save_uploads(folder, scope, folder_name=None):
     staging.mkdir(mode=0o700, exist_ok=True)
     if staging.is_symlink():
         abort(503, "Upload storage is unavailable.")
-    remaining = DRIVE_QUOTA - drive_usage(scope, folder_name)
+    remaining = DRIVE_QUOTA - drive_usage(folder)
     if remaining < 0:
         abort(413, "Drive storage quota exceeded.")
     with tempfile.TemporaryDirectory(dir=staging) as batch:
@@ -522,7 +435,7 @@ def save_uploads(folder, scope, folder_name=None):
         try:
             # Reserve the database write lock before counting usage so concurrent uploads cannot claim the same free quota.
             conn.execute("BEGIN IMMEDIATE")
-            if drive_usage(scope, folder_name) + sum(item[1].stat().st_size for item in verified) > DRIVE_QUOTA:
+            if drive_usage(folder) + sum(item[1].stat().st_size for item in verified) > DRIVE_QUOTA:
                 abort(413, "Drive storage quota exceeded.")
             for name, staged, digest, params in verified:
                 name = unique_name(folder, name)
@@ -552,10 +465,7 @@ def save_uploads(folder, scope, folder_name=None):
 
 
 def valid_stored_name(name):
-    # unique_name adds a numeric suffix when uploading or restoring a duplicate.
-    """Validate a filename while allowing the numbered suffixes generated for duplicate
-    uploads and restores.
-    """
+    """Allow the numeric suffix that unique_name adds to duplicate uploads."""
     base = re.sub(r"(?: \(\d+\))+(?=\.[^.]+$|$)", "", name)
     return bool(base) and secure_filename(base) == base
 
@@ -706,60 +616,29 @@ def unique_name(folder: Path, name: str) -> str:
     return candidate
 
 
-def move_to_trash(scope: str, folder_name: Optional[str], filename: str,
-                  target: Path) -> bool:
-    """Move the stored bytes into the recycle bin and move the integrity record to the new
-    path. Record the original location for restoration.
-    """
-    TRASH_STORAGE.mkdir(exist_ok=True)
-    if TRASH_STORAGE.is_symlink():
-        abort(503, "Recycle bin storage is unavailable.")
+def delete_file(folder, name):
+    """Hold the file outside the drive until its integrity record is committed."""
+    if not valid_stored_name(name):
+        abort(404)
+    target = folder / name
     conn = db()
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         if target.is_symlink() or not target.is_file():
-            return False
-        cursor = conn.execute(
-            "INSERT INTO recycle_bin "
-            "(user_id, username, storage_scope, folder_name, filename, deleted_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (session["uid"], session["username"], scope, folder_name, filename,
-             datetime.now(timezone.utc).isoformat(timespec="seconds")),
-        )
-        trash_path = TRASH_STORAGE / str(cursor.lastrowid)
-        conn.execute("UPDATE file_integrity SET path=? WHERE path=?",
-                     (storage_key(trash_path), storage_key(target)))
-        target.replace(trash_path)
+            abort(404)
+        conn.execute("DELETE FROM file_integrity WHERE path=?", (storage_key(target),))
+        pending = Path(tempfile.mkdtemp(dir=STORAGE, prefix=".delete-"))
+        backup = pending / "file"
         try:
-            conn.commit()
-        except sqlite3.Error:
-            trash_path.replace(target)
-            raise
-    return True
-
-
-def accessible_trash_entry(trash_id: int) -> sqlite3.Row:
-    """Find a recycle-bin item the current user may manage. Admins can also manage items
-    removed from shared folders.
-    """
-    if TRASH_STORAGE.is_symlink():
-        abort(503, "Recycle bin storage is unavailable.")
-    if session.get("role") == "admin":
-        entry = db().execute(
-            "SELECT * FROM recycle_bin WHERE id = ? "
-            "AND (storage_scope = 'shared' OR "
-            "(storage_scope = 'personal' AND user_id = ?))",
-            (trash_id, session["uid"]),
-        ).fetchone()
-    else:
-        entry = db().execute(
-            "SELECT * FROM recycle_bin WHERE id = ? "
-            "AND storage_scope = 'personal' AND user_id = ?",
-            (trash_id, session["uid"]),
-        ).fetchone()
-    if not entry:
-        abort(404)
-    return entry
+            target.replace(backup)
+            try:
+                conn.commit()
+            except sqlite3.Error:
+                backup.replace(target)
+                raise
+            backup.unlink()
+        finally:
+            pending.rmdir()
 
 
 KIND_LABELS = {
@@ -1052,207 +931,58 @@ def assign_workspace(user_id):
 @app.route("/admin/folders", methods=["POST"])
 @admin_required
 def create_shared_folder():
-    """Create a validated top-level workspace or a subfolder of an existing shared folder."""
+    """Create a top-level workspace."""
     check_csrf()
     name = request.form.get("name", "").strip()
-    parent_folder = request.form.get("parent_folder", "").strip()
+    if request.form.get("parent_folder"):
+        abort(400, "Shared workspaces only support top-level folders.")
     if not name or len(name) > 50 or secure_filename(name) != name:
         flash("Folder names must be 1–50 characters and use letters, numbers, dots, underscores or hyphens.")
         return redirect(url_for("admin"))
     if SHARED_STORAGE.is_symlink():
         abort(404)
-    parent = shared_folder(parent_folder) if parent_folder else SHARED_STORAGE
-    target = parent / name
+    target = SHARED_STORAGE / name
     try:
         target.mkdir()
     except FileExistsError:
         flash("That shared folder already exists.")
         return redirect(url_for("admin"))
     flash(f"Shared folder {name} created.")
-    folder_path = f"{parent_folder}/{name}" if parent_folder else name
-    return redirect(url_for("shared_drive", folder_path=folder_path))
+    return redirect(url_for("shared_drive", folder_path=name))
 
 
-@app.route("/shared/<path:folder_path>")
+@app.route("/shared/<folder_path>")
 @login_required
 def shared_drive(folder_path):
-    """Authorize access to a shared path and render its files, subfolders, uploader
-    details and navigation trail.
-    """
-    if session.get("role") not in {"admin", "workspace"}:
-        abort(403)
-    workspace_root = None
-    if session.get("role") == "workspace":
-        workspace_root = assigned_workspace_folder()
-        if not workspace_can_access(folder_path):
-            abort(403)
-    folder = shared_folder(folder_path)
-    subfolders = subfolder_names(folder_path)
+    folder = authorized_workspace(folder_path)
     details = upload_details("shared", folder_name=folder_path)
     files, _ = listed_files(folder, details)
     return render_template(
         "shared.html", files=files, folder_path=folder_path,
-        subfolders=subfolders,
-        breadcrumbs=folder_breadcrumbs(folder_path, workspace_root),
         username=session["username"], is_admin=session.get("role") == "admin",
-        can_upload=session.get("role") in {"admin", "workspace"},
         upload_limit=app.config["MAX_CONTENT_LENGTH"],
     )
 
 
-@app.route("/trash")
-@login_required
-def recycle_bin():
-    """Render deleted items visible to this account, including their original location,
-    deletion time and stored size.
-    """
-    if session.get("role") == "admin":
-        entries = db().execute(
-            "SELECT * FROM recycle_bin WHERE storage_scope = 'shared' "
-            "OR (storage_scope = 'personal' AND user_id = ?) "
-            "ORDER BY id DESC",
-            (session["uid"],),
-        ).fetchall()
-    else:
-        entries = db().execute(
-            "SELECT * FROM recycle_bin "
-            "WHERE storage_scope = 'personal' AND user_id = ? ORDER BY id DESC",
-            (session["uid"],),
-        ).fetchall()
-    files = []
-    for entry in entries:
-        trashed_file = TRASH_STORAGE / str(entry["id"])
-        if entry["storage_scope"] == "shared":
-            location = entry["folder_name"] or "Shared folders"
-        else:
-            location = "My Drive"
-        files.append({
-            "id": entry["id"],
-            "name": entry["filename"],
-            "kind": kind_of(entry["filename"]),
-            "label": KIND_LABELS[kind_of(entry["filename"])],
-            "location": location,
-            "deleted_by": entry["username"],
-            "deleted_at": display_upload_time(entry["deleted_at"]),
-            "size": human_size(trashed_file.stat().st_size)
-            if trashed_file.is_file() and not trashed_file.is_symlink()
-            else "-",
-        })
-    return render_template(
-        "trash.html", files=files, username=session["username"],
-        is_admin=session.get("role") == "admin",
-    )
-
-
-@app.route("/trash/<int:trash_id>/restore", methods=["POST"])
-@login_required
-def restore_from_trash(trash_id):
-    """Return an authorized recycled file to its original folder and update its integrity
-    record. Use a numbered name if the original is taken.
-    """
-    check_csrf()
-    db().execute("BEGIN IMMEDIATE")
-    entry = accessible_trash_entry(trash_id)
-    trashed_file = TRASH_STORAGE / str(entry["id"])
-    if not trashed_file.is_file() or trashed_file.is_symlink():
-        abort(410, "The trashed file is no longer available.")
-    if entry["storage_scope"] == "personal":
-        destination_folder = user_dir()
-    else:
-        destination_folder = shared_folder(entry["folder_name"])
-    if not valid_stored_name(entry["filename"]):
-        abort(409, "The recycled file has an invalid name.")
-    filename = unique_name(destination_folder, entry["filename"])
-    destination = destination_folder / filename
-    trashed_file.replace(destination)
-    try:
-        db().execute("UPDATE file_integrity SET path=? WHERE path=?",
-                     (storage_key(destination), storage_key(trashed_file)))
-        db().execute("DELETE FROM recycle_bin WHERE id = ?", (entry["id"],))
-        db().commit()
-    except sqlite3.Error:
-        db().rollback()
-        # If saving the restored location fails, put the file back where its database record points.
-        destination.replace(trashed_file)
-        raise
-    flash(f"{filename} restored.")
-    return redirect(url_for("recycle_bin"))
-
-
-@app.route("/trash/<int:trash_id>/delete", methods=["POST"])
-@login_required
-def permanently_delete_from_trash(trash_id):
-    """Remove an authorized recycled file and its associated integrity and recycle-bin
-    records.
-    """
-    check_csrf()
-    db().execute("BEGIN IMMEDIATE")
-    entry = accessible_trash_entry(trash_id)
-    trashed_file = TRASH_STORAGE / str(entry["id"])
-    if trashed_file.is_symlink():
-        abort(404)
-    conn = db()
-    conn.execute("DELETE FROM file_integrity WHERE path=?", (storage_key(trashed_file),))
-    conn.execute("DELETE FROM recycle_bin WHERE id = ?", (entry["id"],))
-    if trashed_file.is_file():
-        pending = Path(tempfile.mkdtemp(prefix=".purge-", dir=TRASH_STORAGE))
-        backup = pending / "file"
-        try:
-            trashed_file.replace(backup)
-        except OSError:
-            pending.rmdir()
-            raise
-        try:
-            conn.commit()
-        except sqlite3.Error:
-            backup.replace(trashed_file)
-            pending.rmdir()
-            raise
-        backup.unlink()
-        pending.rmdir()
-    else:
-        conn.commit()
-    flash(f"{entry['filename']} permanently deleted.")
-    return redirect(url_for("recycle_bin"))
-
-
-@app.route("/shared/<path:folder_path>/upload", methods=["POST"])
+@app.route("/shared/<folder_path>/upload", methods=["POST"])
 @login_required
 def upload_shared(folder_path):
-    """Authorize the shared destination and check CSRF before passing the files to the
-    common upload handler.
-    """
-    if session.get("role") == "workspace":
-        if not workspace_can_access(folder_path):
-            abort(403)
-    elif session.get("role") != "admin":
-        abort(403)
+    folder = authorized_workspace(folder_path)
     check_csrf()
-    return save_uploads(shared_folder(folder_path), "shared", folder_path)
+    return save_uploads(folder, "shared", folder_path)
 
 
-@app.route("/shared/<path:folder_path>/download/<path:name>")
+@app.route("/shared/<folder_path>/download/<name>")
 @login_required
 def download_shared(folder_path, name):
-    """Check the caller's role and workspace before requesting a verified file download."""
-    if session.get("role") not in {"admin", "workspace"}:
-        abort(403)
-    if session.get("role") == "workspace" and not workspace_can_access(folder_path):
-        abort(403)
-    return verified_download(shared_folder(folder_path), name)
+    return verified_download(authorized_workspace(folder_path), name)
 
 
-@app.route("/shared/<path:folder_path>/delete/<path:name>", methods=["POST"])
+@app.route("/shared/<folder_path>/delete/<name>", methods=["POST"])
 @admin_required
 def delete_shared(folder_path, name):
-    """Handle an admin's request to move a shared file to the recycle bin after validating
-    CSRF and the filename.
-    """
     check_csrf()
-    if not valid_stored_name(name):
-        abort(404)
-    target = shared_folder(folder_path) / name
-    move_to_trash("shared", folder_path, name, target)
+    delete_file(shared_folder(folder_path), name)
     return redirect(url_for("shared_drive", folder_path=folder_path))
 
 
@@ -1276,14 +1006,8 @@ def download(name):
 @app.route("/delete/<path:name>", methods=["POST"])
 @personal_drive_required
 def delete(name):
-    """Validate a personal-drive deletion request and move the selected file to the
-    recycle bin.
-    """
     check_csrf()
-    if not valid_stored_name(name):
-        abort(404)
-    target = user_dir() / name
-    move_to_trash("personal", None, name, target)
+    delete_file(user_dir(), name)
     return redirect(url_for("index"))
 
 
@@ -1342,7 +1066,8 @@ if __name__ == "__main__":
                 )
                 print("Admin user created.")
     else:
-        from waitress import serve
+        from importlib import import_module
+        serve = import_module("waitress").serve
 
         port = int(os.environ.get("PORT", "8000"))
         proxy_options = {}

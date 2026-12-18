@@ -162,11 +162,6 @@
   /* ---------- delete confirmation ---------- */
   document.querySelectorAll("form.delete-form").forEach((form) => {
     form.addEventListener("submit", (e) => {
-      if (!confirm('Move "' + form.dataset.name + '" to the recycle bin?')) e.preventDefault();
-    });
-  });
-  document.querySelectorAll("form.permanent-delete-form").forEach((form) => {
-    form.addEventListener("submit", (e) => {
       if (!confirm('Permanently delete "' + form.dataset.name + '"? This cannot be undone.')) {
         e.preventDefault();
       }
