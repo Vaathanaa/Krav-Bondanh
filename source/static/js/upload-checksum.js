@@ -2,6 +2,7 @@
 importScripts("vendor/sha256.js");
 
 self.onmessage = ({ data: file }) => {
+  // Use one digest across all chunks so the server can verify the whole file.
   const digest = self.sha256.create();
   const chunkSize = 1024 * 1024;
   const reader = new FileReaderSync();
