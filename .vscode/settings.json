@@ -1,4 +1,5 @@
 {
+  // These patterns hide files in Explorer. Git uses .gitignore separately.
   "files.exclude": {
     "**/__pycache__": true,
     "**/.venv": true,
