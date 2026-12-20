@@ -2,6 +2,7 @@
 *.key
 users.db
 users.db-*
+# Track the empty storage folder without committing uploaded files.
 /source/storage/*
 !/source/storage/.gitkeep
 .env
