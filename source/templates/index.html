@@ -26,7 +26,6 @@
   <aside>
     <button class="new" id="newBtn"><span class="plus">+</span>New file</button>
     <div class="nav">My Drive</div>
-    <a class="folder-link" href="{{ url_for('recycle_bin') }}">Recycle bin</a>
     <div class="nav-label">Shared folders</div>
     {% for folder in shared_folders %}
     <a class="folder-link" href="{{ url_for('shared_drive', folder_path=folder) }}">{{ folder }}</a>
@@ -102,7 +101,7 @@
             </a>
             <form class="delete-form" method="post" action="{{ url_for('delete', name=f.name) }}" data-name="{{ f.name }}">
               <input type="hidden" name="csrf" value="{{ csrf_token() }}">
-              <button title="Delete" aria-label="Delete {{ f.name }}">
+              <button title="Delete permanently" aria-label="Permanently delete {{ f.name }}">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                      stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M4 7h16"></path><path d="M9 7V4.5h6V7"></path>
